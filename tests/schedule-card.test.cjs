@@ -1,0 +1,315 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+
+const context = vm.createContext({
+  HTMLElement: class { attachShadow() { this.shadowRoot = { querySelector: () => null, querySelectorAll: () => [] }; } },
+  customElements: { get: () => false, define: () => {} },
+  window: { confirm: () => true },
+  setInterval, clearInterval,
+});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../heatmiseredge-schedule-card.js"), "utf8"), context);
+const Card = vm.runInContext("HeatmiserEdgeScheduleCard", context);
+
+function cardWith(modes, type = "thermostat") {
+  const card = new Card();
+  card.render = () => {};
+  const size = type === "thermostat" ? 168 : 112;
+  card.devices = modes.map((mode, index) => ({
+    device: String(index), name: `Device ${index}`, mode, type,
+    registers: Array(size).fill(0), accessible: true,
+  }));
+  card.drafts = new Map(card.devices.map((device) => [device.device, device.registers.slice()]));
+  card.config = { device: card.devices.map((device) => device.device) };
+  return card;
+}
+
+test("mixed modes show most detailed view and recommend majority, breaking ties by detail", () => {
+  const card = cardWith([2, 1, 2]);
+  assert.equal(card.displayMode(), 1);
+  assert.equal(card.groups().length, 7);
+  assert.match(card.modeHtml(), /24 hour \(recommended\)/);
+  assert.doesNotMatch(card.modeHtml(), /data-mode="0"/);
+  const tied = cardWith([2, 1]);
+  assert.match(tied.modeHtml(), /7 day \(recommended\)/);
+});
+
+test("single-device mode hides group mode warnings and alignment when switching devices", () => {
+  const card = cardWith([1, 2, 3]);
+  card.config.single_device = true;
+  const selector = { value: "0", addEventListener: (name, handler) => { selector[name] = handler; } };
+  card.shadowRoot.querySelector = (query) => query === "#device-selector" ? selector : null;
+  card.render = Card.prototype.render;
+  card.activeDevice = "0";
+  card.render();
+  for (const device of ["0", "1", "2"]) {
+    selector.value = device;
+    selector.change();
+    assert.doesNotMatch(card.shadowRoot.innerHTML, /Schedule modes differ|data-mode=/);
+    if (device === "2") assert.match(card.shadowRoot.innerHTML, /Scheduling is disabled/);
+    else assert.doesNotMatch(card.shadowRoot.innerHTML, /Scheduling is disabled/);
+  }
+  card.config.single_device = false;
+  card.render();
+  assert.match(card.shadowRoot.innerHTML, /Schedule modes differ/);
+  assert.match(card.shadowRoot.innerHTML, /data-mode="1"/);
+});
+
+test("weekday edits only change the selected field and preserve other days", () => {
+  const card = cardWith([0]);
+  card.updateField({ dataset: { device: "0", days: "1,2,3,4,5", period: "0", field: "temperature" }, value: "21.5" });
+  const draft = card.drafts.get("0");
+  for (let day = 1; day <= 5; day++) assert.equal(draft[day * 24 + 2], 215);
+  assert.equal(draft[2], 0);
+  assert.equal(draft[6 * 24 + 2], 0);
+  assert.equal(card.isDirty(), true);
+});
+
+test("timer time edits preserve the opposing time and stage only after apply", async () => {
+  const card = cardWith([1], "timer");
+  card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "end" }, value: "18:30" });
+  assert.equal(card.devices[0].registers[18], 0);
+  let request;
+  card.service = async (service, data) => { request = { service, data }; };
+  await card.apply();
+  assert.equal(request.service, "stage_schedules");
+  assert.equal(request.data.updates[0].expected_mode, 1);
+  assert.equal(JSON.stringify(request.data.updates[0].changes), JSON.stringify([
+    { register: 68, value: 18, expected: 0 },
+    { register: 69, value: 30, expected: 0 },
+  ]));
+  assert.equal(card.devices[0].pending, true);
+  assert.equal(card.isDirty(), false);
+});
+
+test("unread devices are excluded from edits and join after drafts are applied", async () => {
+  const card = cardWith([1, 1]);
+  const [first, second] = card.devices;
+  const unread = { device: "1", name: "Device 1", type: null, registers: null, accessible: false };
+  let response = [first, unread];
+  const calls = [];
+  card.service = async (service, data) => {
+    calls.push({ service, data });
+    if (service === "get_schedules") return { response: { devices: response } };
+  };
+  card.activeDevice = "1";
+  await card.load();
+  assert.equal(card.devices.length, 1);
+  assert.equal(card.activeDevice, "0");
+  assert.match(card.statusHtml(), /Device 1.*Schedule unavailable/s);
+  card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "20" });
+  response = [first, second];
+  await card.load(true);
+  assert.equal(card.devices.length, 1);
+  assert.match(card.statusHtml(), /Schedule available after edits are applied/);
+  await card.apply();
+  assert.equal(calls.find((call) => call.service === "stage_schedules").data.updates.length, 1);
+  await card.load(true);
+  assert.equal(card.devices.length, 2);
+  assert.equal(card.drafts.get("0")[26], 200);
+  assert.equal(card.drafts.get("1")[26], 0);
+});
+
+test("all unread devices show a status instead of a loading or error message", async () => {
+  const card = cardWith([1, 1]);
+  card.service = async () => ({ response: { devices: card.config.device.map((device) =>
+    ({ device, name: `Device ${device}`, type: null, registers: null, accessible: false })) } });
+  await card.load();
+  assert.equal(card.devices.length, 0);
+  assert.equal(card.loadedConfig, card.config);
+  assert.equal(card.error, "");
+  Card.prototype.render.call(card);
+  assert.match(card.shadowRoot.innerHTML, /No cached schedules are available yet/);
+  assert.match(card.shadowRoot.innerHTML, /Device 0.*Schedule unavailable/s);
+});
+
+test("a recovered device joins automatically and cached offline schedules remain editable", async () => {
+  const card = cardWith([1, 1]);
+  const [first, second] = card.devices;
+  first.accessible = false;
+  let response = [first, { device: "1", name: "Device 1", type: null, registers: null, accessible: false }];
+  card.service = async () => ({ response: { devices: response } });
+  await card.load();
+  assert.equal(card.devices.length, 1);
+  assert.match(card.statusHtml(), /Device 0.*Unavailable/s);
+  response = [first, second];
+  await card.load(true);
+  assert.equal(card.devices.length, 2);
+  assert.equal(card.unreadDevices.length, 0);
+});
+
+test("mode alignment targets only loaded devices", async () => {
+  const card = cardWith([1, 2]);
+  card.config.device.push("unread");
+  card.service = async (service, data) => {
+    if (service === "align_schedule_modes") assert.equal(JSON.stringify(data.devices), '["0","1"]');
+    else return { response: { devices: [...card.devices, {
+      device: "unread", name: "Unread", type: null, registers: null, accessible: false,
+    }] } };
+  };
+  await card.align(1);
+  assert.equal(card.error, "");
+});
+
+test("invalid temperatures prevent applying and preserve the original draft", async () => {
+  const card = cardWith([1]);
+  card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "36" });
+  assert.equal(card.invalid.size, 1);
+  assert.equal(card.drafts.get("0")[26], 0);
+  card.service = () => { throw new Error("should not write"); };
+  await card.apply();
+});
+
+test("group bars put the most common schedule first and label its devices", () => {
+  const card = cardWith([1, 1, 1]);
+  card.devices[0].name = "Downstairs Bedroom";
+  card.devices[1].name = "East Bedroom";
+  card.devices[2].name = "West Bedroom";
+  card.drafts.get("0")[26] = 180;
+  card.drafts.get("1")[26] = 210;
+  card.drafts.get("2")[26] = 210;
+  const variants = card.variants([1]);
+  assert.equal(variants.length, 2);
+  assert.equal(variants[0].devices.length, 2);
+  assert.equal(variants[0].devices[0].device, "1");
+  assert.match(card.barsHtml([1]), /EB, WB/);
+  assert.match(card.barsHtml([1]), /DB/);
+});
+
+test("group edits change only the chosen field on every device", () => {
+  const card = cardWith([1, 1]);
+  card.drafts.get("0")[26] = 180;
+  card.drafts.get("1")[26] = 220;
+  card.drafts.get("0")[30] = 160;
+  card.drafts.get("1")[30] = 190;
+  card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "20" });
+  assert.equal(card.drafts.get("0")[26], 200);
+  assert.equal(card.drafts.get("1")[26], 200);
+  assert.equal(card.drafts.get("0")[30], 160);
+  assert.equal(card.drafts.get("1")[30], 190);
+});
+
+test("single-device editing leaves other devices untouched", () => {
+  const card = cardWith([1, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "20" });
+  assert.equal(card.drafts.get("0")[26], 200);
+  assert.equal(card.drafts.get("1")[26], 0);
+  assert.equal(card.hasDiscrepancies(), false);
+});
+
+test("single-device selector uses a dropdown and changes the displayed status", () => {
+  const card = cardWith([1, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.unreadDevices = [{ device: "2", name: "Unread", registers: null }];
+  const selector = { addEventListener: (name, handler) => { selector[name] = handler; } };
+  card.shadowRoot.querySelector = (query) => query === "#device-selector" ? selector : null;
+  card.render = Card.prototype.render;
+  context.customElements.get = (name) => name === "ha-selector";
+  try {
+    card.render();
+    assert.equal(selector.selector.select.mode, "dropdown");
+    assert.equal(selector.value, "0");
+    assert.match(card.statusHtml(), /Device 0/);
+    assert.doesNotMatch(card.statusHtml(), /Device 1|Unread/);
+
+    selector["value-changed"]({ detail: { value: "1" } });
+    assert.equal(card.activeDevice, "1");
+    assert.match(card.statusHtml(), /Device 1/);
+    assert.doesNotMatch(card.statusHtml(), /Device 0|Unread/);
+
+    card.invalid.add("invalid");
+    selector["value-changed"]({ detail: { value: "0" } });
+    assert.equal(card.activeDevice, "1");
+    assert.equal(selector.value, "1");
+  } finally {
+    context.customElements.get = () => false;
+  }
+  card.config.single_device = false;
+  assert.match(card.statusHtml(), /Device 0.*Device 1.*Unread/s);
+});
+
+test("single-device selector falls back to a native dropdown", () => {
+  const card = cardWith([1, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  const selector = { value: "0", addEventListener: (name, handler) => { selector[name] = handler; } };
+  card.shadowRoot.querySelector = (query) => query === "#device-selector" ? selector : null;
+  card.render = Card.prototype.render;
+  card.render();
+  assert.match(card.shadowRoot.innerHTML, /<select id="device-selector">/);
+  selector.value = "1";
+  selector.change();
+  assert.equal(card.activeDevice, "1");
+  assert.match(card.statusHtml(), /Device 1/);
+  assert.doesNotMatch(card.statusHtml(), /Device 0/);
+});
+
+test("timer on segments share the warm thermostat colour and text contrast", () => {
+  const card = cardWith([1], "timer");
+  card.drafts.get("0")[16] = 9;
+  card.drafts.get("0")[18] = 10;
+  assert.match(card.barsHtml([1]), /class="segment timer-on"/);
+  Card.prototype.render.call(card);
+  assert.match(card.shadowRoot.innerHTML, /\.warm, \.timer-on \{ background: #ffbd00; color: #242424; \}/);
+});
+
+test("synchronisation selects the daily majority, breaks ties by device order, and preserves reserved values", () => {
+  const card = cardWith([1, 1, 1]);
+  card.drafts.get("0")[26] = 180;
+  card.drafts.get("1")[26] = 210;
+  card.drafts.get("2")[26] = 210;
+  card.drafts.get("0")[50] = 170;
+  card.drafts.get("1")[50] = 180;
+  card.drafts.get("2")[50] = 190;
+  card.drafts.get("0")[27] = 123;
+  card.drafts.get("1")[27] = 456;
+  card.drafts.get("0")[40] = 42;
+  assert.equal(card.hasDiscrepancies(), true);
+  card.synchronise();
+  assert.deepEqual(card.devices.map((device) => card.drafts.get(device.device)[26]), [210, 210, 210]);
+  assert.deepEqual(card.devices.map((device) => card.drafts.get(device.device)[50]), [170, 170, 170]);
+  assert.equal(card.drafts.get("0")[27], 123);
+  assert.equal(card.drafts.get("1")[27], 456);
+  assert.equal(card.drafts.get("0")[40], 42);
+  assert.equal(card.hasDiscrepancies(), false);
+  assert.equal(card.devices[0].registers[26], 0);
+});
+
+test("timelines carry thermostat setpoints and overnight timer periods across midnight", () => {
+  const thermostat = cardWith([1]);
+  const values = thermostat.drafts.get("0");
+  for (let day = 0; day < 7; day++) {
+    for (let period = 0; period < 4; period++) values[day * 24 + period * 4] = 24;
+  }
+  values[0] = 22;
+  values[2] = 180;
+  values[24] = 7;
+  values[26] = 210;
+  const segments = thermostat.segments(thermostat.devices[0], 1);
+  assert.equal(segments[0].value, 180);
+  assert.equal(segments[0].end, 420);
+  assert.equal(segments[1].value, 210);
+
+  const timer = cardWith([1], "timer");
+  const times = timer.drafts.get("0");
+  for (let day = 0; day < 7; day++) {
+    for (let period = 0; period < 4; period++) {
+      times[day * 16 + period * 4] = 24;
+      times[day * 16 + period * 4 + 2] = 24;
+    }
+  }
+  times[0] = 23; times[2] = 2;
+  times[16] = 9; times[18] = 10;
+  const timerSegments = timer.segments(timer.devices[0], 1);
+  assert.equal(JSON.stringify(timerSegments), JSON.stringify([
+    { start: 0, end: 120, value: true },
+    { start: 120, end: 540, value: false },
+    { start: 540, end: 600, value: true },
+    { start: 600, end: 1440, value: false },
+  ]));
+});

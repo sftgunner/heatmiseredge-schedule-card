@@ -1,171 +1,107 @@
-# Heatmiser Thermostat Schedule Card
+# Heatmiser Edge schedule card
 
-A custom card for Home Assistant that provides a visual interface for viewing and editing Heatmiser Edge thermostat schedules.
+View and edit cached schedules for Heatmiser Edge thermostats or timers. A card
+can contain multiple devices, but cannot mix thermostats and timers.
 
-## Features
-
-- Visual timeline display of heating schedules
-- Support for different schedule modes (24 Hour, Weekday/Weekend, 7 Day)
-- Color-coded temperature segments
-- Click-to-edit functionality
-- Real-time schedule updates
-- Temperature range: 5-35°C
-- Up to 4 time periods per day
-- Apply changes to single days, weekdays/weekends, or all days
+Install the matching version of the
+[Heatmiser Edge integration](https://github.com/sftgunner/heatmiseredge-integration)
+before using this card.
 
 ## Installation
 
-1. Download the `heatmiseredge-schedule-card.js` file
-2. Copy it to your `config/www` folder
-3. Add the following to your dashboard resources:
+1. Copy `heatmiseredge-schedule-card.js` to `config/www`.
+2. Add a dashboard resource pointing to `/local/heatmiseredge-schedule-card.js`
+   and set its type to `module`.
+3. After updating the integration, restart Home Assistant so its new services
+   are loaded.
 
-```yaml
-resources:
-  - url: /local/heatmiseredge-schedule-card.js
-    type: module
-```
+## Configuration
 
-## Usage
+Add **Heatmiser Edge schedule card** in the dashboard editor and select one or
+more devices of the same type.
 
-Add the card to your dashboard through the UI:
+- **Group mode** (default): matching schedules share a timeline; differing
+  schedules appear as separate bars.
+- **Edit one device at a time**: adds a device dropdown and shows only the
+  selected device's schedule and status. Draft edits are kept when switching
+  devices.
+- Group synchronisation and mode-alignment controls are available only in
+  group mode.
 
-1. Click "Add Card"
-2. Choose "Custom: Heatmiser Thermostat Card"
-3. Select your Heatmiser Edge device from the dropdown
-
-Or add it manually in YAML:
+Example configuration:
 
 ```yaml
 type: custom:heatmiseredge-schedule-card
-device: YOUR_DEVICE_ID
+title: Heating schedules
+device:
+  - DEVICE_ID_1
+  - DEVICE_ID_2
+single_device: false
 ```
 
-## Interface
+The existing single-device `device: DEVICE_ID` configuration also works.
 
-### Schedule Display
-- Each day shows a timeline from 00:00 to 24:00
-- Different colors represent different temperatures:
-  - Blue (<15°C)
-  - Light Blue (15-18°C)
-  - Yellow (19-22°C)
-  - Red (≥23°C)
-- Tick marks show 15-minute intervals
-- Major tick marks show 3-hour intervals
+## Editing schedules
 
-### Editing
-1. Click "Edit" or anywhere on a day's row to open the editor
-2. Set up to 4 time periods with:
-   - Start time (HH:MM)
-   - Temperature (5-35°C)
-3. Choose how to apply changes:
-   - "Apply" - Updates just this day
-   - "Apply weekdays/weekends" - Updates all weekdays or weekend days
-   - "Apply all" - Updates the entire week
+### Timelines and periods
 
-### Schedule Modes
-The card automatically adapts to your thermostat's schedule mode:
-- **24 Hour**: Shows one day that applies to all days
-- **Weekday/Weekend**: Shows two schedules (weekday and weekend)
-- **7 Day**: Shows individual schedules for each day
+- Click a timeline or its **Edit** button to edit four periods.
+- Thermostats use start times and temperatures; timers use on and off times.
+- The initial thermostat temperature carries over from the previous day.
+  Timer bars include overnight periods.
+- Clear a time to set its disabled value, 24:00. Reserved thermostat
+  registers are preserved.
+- When days are grouped, the bar shows the first stored day. If stored days
+  differ, the card warns that an edit applies to that field on every day in
+  the group.
 
-## Technical Details
+### Group editing
 
-- Updates happen in real-time when changes are made
-- Schedule data is stored in Modbus registers (50-217)
-- Each time period uses 4 registers:
-  - Hour (0-24)
-  - Minute (0-59)
-  - Temperature (50-350, representing 5.0-35.0°C)
-  - Reserved (always 0)
-- Periods 5-6 are reserved and set to defaults (24:00, 16°C)
+- Separate schedule bars show device initials; the most common schedule
+  appears first. Hover over the initials to see the full device names.
+- Editing a field changes that field for all devices, leaving other
+  differences untouched. The bar you open supplies the initial values.
+- **Synchronise across the group** drafts the most common schedule separately
+  for each stored day. Ties use the first configured device. Synchronisation
+  does not change schedule modes and still requires **Apply**.
 
-## Troubleshooting
+### Schedule modes
 
-- If the schedule doesn't update, click the refresh button
-- Changes may take a few seconds to apply
-- Check the browser console for error messages
-- Verify your device has proper Modbus connectivity
+- In group mode, the card shows the most detailed mode used by the selected
+  devices. If modes differ, devices in less detailed modes may not follow every
+  displayed day.
+- The card offers alignment to modes already used by the group and recommends
+  the most common mode (the more detailed mode wins a tie). Alignment changes
+  modes immediately after confirmation; it does not copy or modify daily
+  schedules.
+- A device with scheduling disabled shows a warning. A failed alignment may
+  leave some devices changed; the card reports the error.
 
-## Dependencies
+### Device availability
 
-- Requires the Heatmiser Edge integration
-- Works with Heatmiser Edge thermostats
+- Devices without a loaded schedule are excluded from editing, synchronisation,
+  and mode alignment. They appear in the status list in group mode. In
+  single-device mode, only loaded devices are listed.
+- Previously read devices retain their cached schedules when offline.
+- A newly read device joins the editor after current edits are applied.
 
-## Developer Documentation
+## Applying changes
 
-### Core Components
+- Edits stay in the browser until **Apply** is clicked. Apply checks that the
+  schedule mode and edited registers have not changed since loading, then
+  stages changes in the integration's register cache.
+- The integration writes staged values on a subsequent poll and retries
+  failures. The device status shows **Write pending** until the write succeeds.
+- Staged values are held in memory and are lost if Home Assistant restarts
+  before they are written.
+- If a conflict is reported, refresh the dashboard and re-enter the edits.
+- The card refreshes cached schedules and device statuses every 30 seconds
+  while connected; un-applied edits are preserved during refresh.
 
-#### Card Initialization
-- `constructor()`: Initializes default schedule data structure and state tracking
-- `setConfig(config)`: Validates device configuration
-- `set hass(hass)`: Entry point for Home Assistant state updates
+## Development
 
-#### Schedule Data Management
-- `thermostatSchedule`: Core data structure storing schedule information per day
-- `thermostatScheduleRegister`: Raw register values (168 values total: 7 days × 6 periods × 4 values)
-- `dayRegisterStartingByte`: Maps days to their starting register addresses [74, 98, 122, 146, 170, 194, 50]
+Run the focused card tests with:
 
-#### Device Communication
-- `readScheduleFromDevice()`: Reads schedule from device entities
-  - Converts entity states to schedule format
-  - Updates both `thermostatSchedule` and `thermostatScheduleRegister`
-- `writeRegisters(registerStart, values, isLastWrite)`: Writes to device registers
-  - Handles single/multiple period writes
-  - Controls refresh timing via `isLastWrite` parameter
-
-#### UI Rendering
-- `render()`: Builds initial card HTML structure
-- `renderAll()`: Renders all day schedules
-- `renderDay(day)`: Renders single day's schedule
-  - Creates timeline segments
-  - Handles temperature color coding
-  - Builds time ticker marks
-- `updateScheduleDisplay()`: Updates UI when schedule changes
-  - Uses `_lastRenderedSchedule` to prevent unnecessary updates
-  - Updates segments in place when possible
-
-#### Schedule Editing
-- `applySchedule(day, type)`: Handles schedule updates
-  - Types: 'single', 'group', 'all'
-  - Converts UI values to register format
-  - Manages register writes sequence
-- `getRegisterValuesFromInputs(day)`: Converts UI inputs to register values
-- `convertScheduleToRegister()`: Converts schedule to raw register format
-
-#### Helper Functions
-- `findClimateEntityFromDevice(deviceId)`: Maps device ID to climate entity
-- `getScheduleMode()`: Determines current schedule mode (24 Hour/Weekday/Weekend/7 Day)
-- `getColorForTemperature(temp)`: Maps temperatures to colors
-- `parseTimeToMinutes(time)`: Converts HH:MM to minutes
-- `prefillEditor(day)`: Populates editor with current values
-
-### Register Format
-Each time period uses 4 consecutive registers:
-1. Hour (0-24)
-2. Minute (0-59)
-3. Temperature (50-350, representing 5.0-35.0°C)
-4. Reserved (always 0)
-
-### Day Register Map
-- Sunday: 50-73 (24 registers)
-- Monday: 74-97
-- Tuesday: 98-121
-- Wednesday: 122-145
-- Thursday: 146-169
-- Friday: 170-193
-- Saturday: 194-217
-
-### Event Flow
-1. User action triggers schedule change
-2. UI inputs converted to register format
-3. Register values written to device
-4. Device updates entity states
-5. Home Assistant pushes state update
-6. Card receives update via `hass` setter
-7. Schedule display refreshes with new values
-
-### Performance Optimizations
-- Schedule change tracking via `_lastRenderedSchedule`
-- DOM updates only for changed segments
-- Register writes batched where possible
-- Editor state maintained during updates
+```sh
+node --test tests/schedule-card.test.cjs
+```
