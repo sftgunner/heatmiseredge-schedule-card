@@ -43,6 +43,28 @@ The existing single-device `device: DEVICE_ID` configuration also works.
 
 ## Editing schedules
 
+### Link to a device
+
+With **Edit one device at a time** enabled, append `heatmiser_device` to the
+view URL to select a configured device when opening the card:
+
+```yaml
+type: shortcut
+label: Bedroom schedule
+icon: mdi:calendar-clock
+tap_action:
+  action: navigate
+  navigation_path: /heating-schedule/specific-thermostat?heatmiser_device=DEVICE_ID
+```
+
+Replace the path with your dashboard and view paths, and `DEVICE_ID` with the
+Home Assistant device ID used in the schedule card's configuration. A relative
+path works in both the website and Companion app. The selector can still be
+used afterward, and staged edits are retained when switching devices. If the
+device is not configured or its schedule has not loaded, the card displays a
+warning and shows an available device instead. If the schedule subsequently
+loads, the linked device is selected unless you have chosen another device.
+
 ### Timelines and periods
 
 - Click a timeline or its **Edit** button to edit four periods.
@@ -67,6 +89,8 @@ The existing single-device `device: DEVICE_ID` configuration also works.
 
 ### Schedule modes
 
+- In single-device mode, the day grouping follows the selected device's mode;
+  group mode warnings and alignment controls are hidden.
 - In group mode, the card shows the most detailed mode used by the selected
   devices. If modes differ, devices in less detailed modes may not follow every
   displayed day.

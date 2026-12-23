@@ -25,6 +25,14 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.activeDevice = null;
     this.revision = 0;
     this.editing = null;
+    this.linkDevice = null;
+    this.linkWarning = "";
+    this.lastLocation = null;
+    this.onLocationChanged = () => {
+      if (!this.readLinkedDevice()) return;
+      this.applyLinkedDevice();
+      if (!this.busy && !this.invalid.size) this.render();
+    };
   }
 
   static getConfigForm() {
@@ -62,6 +70,9 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.editing = null;
     this.error = "";
     this.loadedConfig = null;
+    this.lastLocation = null;
+    this.readLinkedDevice();
+    this.applyLinkedDevice();
     this.render();
     if (ids.length && this._hass && this.isConnected) this.load();
   }
@@ -74,6 +85,9 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   connectedCallback() {
+    window.addEventListener("location-changed", this.onLocationChanged);
+    window.addEventListener("popstate", this.onLocationChanged);
+    this.onLocationChanged();
     if (this.config?.device.length && this._hass && !this.loadedConfig && !this.loading) this.load();
     if (!this.refreshTimer) {
       this.refreshTimer = setInterval(() => {
@@ -83,8 +97,40 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    window.removeEventListener("location-changed", this.onLocationChanged);
+    window.removeEventListener("popstate", this.onLocationChanged);
+    this.lastLocation = null;
     clearInterval(this.refreshTimer);
     this.refreshTimer = null;
+  }
+
+  readLinkedDevice() {
+    if (!this.config) return false;
+    const location = window.location;
+    const device = this.config.single_device
+      ? new URLSearchParams(location.search).get("heatmiser_device") : null;
+    const current = JSON.stringify([location.pathname, device]);
+    if (this.lastLocation === current) return false;
+    this.lastLocation = current;
+    this.linkDevice = device;
+    this.linkWarning = "";
+    return true;
+  }
+
+  applyLinkedDevice() {
+    if (this.linkDevice === null || this.busy || this.invalid.size) return false;
+    if (!this.config.device.includes(this.linkDevice)) {
+      this.linkWarning = "The linked device is not configured in this schedule card.";
+      this.linkDevice = null;
+    } else if (this.devices.some((device) => device.device === this.linkDevice)) {
+      this.activeDevice = this.linkDevice;
+      this.editing = null;
+      this.linkDevice = null;
+      this.linkWarning = "";
+    } else if (this.loadedConfig) {
+      this.linkWarning = "The linked device's schedule is not available yet.";
+    }
+    return true;
   }
 
   getCardSize() { return 8; }
@@ -136,7 +182,11 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         }
         this.loadedConfig = config;
         this.error = "";
-        if (!background || !this.shadowRoot.activeElement) this.render();
+        const previousDevice = this.activeDevice;
+        const previousWarning = this.linkWarning;
+        this.applyLinkedDevice();
+        if (!background || !this.shadowRoot.activeElement ||
+            previousDevice !== this.activeDevice || previousWarning !== this.linkWarning) this.render();
         else this.updateStatuses();
       }
     } catch (error) {
@@ -158,7 +208,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   displayMode() {
-    return HEATMISER_MODE_ORDER.find((mode) => mode !== 3 && this.devices.some((device) => device.mode === mode)) ?? 1;
+    const devices = this.visibleDevices();
+    return HEATMISER_MODE_ORDER.find((mode) => mode !== 3 && devices.some((device) => device.mode === mode)) ?? 1;
   }
 
   groups() {
@@ -514,6 +565,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       @media (max-width: 420px) { .content { --initials-width: 3.2rem; } .period { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .period > span { grid-column: 1 / -1; } }
     </style><ha-card header="${title}"><div class="content">
       ${this.error ? `<ha-alert alert-type="error">${heatmiserEscape(this.error)}</ha-alert>` : ""}
+      ${this.linkWarning ? `<ha-alert alert-type="warning">${heatmiserEscape(this.linkWarning)}</ha-alert>` : ""}
       ${this.unreadDevices.length ? `<ha-alert alert-type="warning">Devices without a loaded schedule are excluded from editing, synchronisation and mode alignment.</ha-alert>` : ""}
       ${!this.devices.length ? `<div id="statuses">${this.statusHtml()}</div><p>${!this.config.device.length ? "Select Heatmiser Edge devices in the card editor." : this.loadedConfig ? "No cached schedules are available yet." : "Loading cached schedules…"}</p>` : `
         ${this.config.single_device && this.devices.length > 1 ? deviceSelector : ""}
@@ -540,6 +592,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
             return;
           }
           this.activeDevice = value;
+          this.linkDevice = null;
+          this.linkWarning = "";
           this.editing = null;
           this.render();
         }
@@ -557,6 +611,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   updateField(field) {
+    const hadInvalid = this.invalid.size > 0;
     const { device: id, days, period, field: kind } = field.dataset;
     const devices = this.config.single_device ? this.devices.filter((item) => item.device === id) : this.devices;
     const key = `${id}:${days}:${period}:${kind}`;
@@ -600,6 +655,10 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }
     const selector = this.shadowRoot.querySelector("#device-selector");
     if (selector) selector.disabled = this.busy || this.invalid.size > 0;
+    if (hadInvalid && this.linkDevice !== null && !this.invalid.size && !this.busy) {
+      this.applyLinkedDevice();
+      this.render();
+    }
   }
 
   async apply() {
@@ -624,6 +683,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       this.error = `Unable to apply schedules: ${error.message || error}`;
     } finally {
       this.busy = false;
+      this.applyLinkedDevice();
       this.render();
     }
   }

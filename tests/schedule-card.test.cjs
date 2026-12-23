@@ -4,11 +4,20 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
+const listeners = new Map();
 const context = vm.createContext({
   HTMLElement: class { attachShadow() { this.shadowRoot = { querySelector: () => null, querySelectorAll: () => [] }; } },
   customElements: { get: () => false, define: () => {} },
-  window: { confirm: () => true },
-  setInterval, clearInterval,
+  window: {
+    confirm: () => true,
+    location: { pathname: "/heating-schedule/specific-thermostat", search: "" },
+    addEventListener: (type, handler) => {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(handler);
+    },
+    removeEventListener: (type, handler) => listeners.get(type)?.delete(handler),
+  },
+  URLSearchParams, setInterval, clearInterval,
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../heatmiseredge-schedule-card.js"), "utf8"), context);
 const Card = vm.runInContext("HeatmiserEdgeScheduleCard", context);
@@ -37,18 +46,24 @@ test("mixed modes show most detailed view and recommend majority, breaking ties 
 });
 
 test("single-device mode hides group mode warnings and alignment when switching devices", () => {
-  const card = cardWith([1, 2, 3]);
+  const card = cardWith([1, 2, 0, 3]);
   card.config.single_device = true;
   const selector = { value: "0", addEventListener: (name, handler) => { selector[name] = handler; } };
   card.shadowRoot.querySelector = (query) => query === "#device-selector" ? selector : null;
   card.render = Card.prototype.render;
   card.activeDevice = "0";
   card.render();
-  for (const device of ["0", "1", "2"]) {
+  for (const [device, headings] of [
+    ["0", ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]],
+    ["1", ["Every day"]],
+    ["2", ["Weekdays", "Weekend"]],
+    ["3", ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]],
+  ]) {
     selector.value = device;
     selector.change();
+    assert.deepEqual(Array.from(card.groups(), ([heading]) => heading), headings);
     assert.doesNotMatch(card.shadowRoot.innerHTML, /Schedule modes differ|data-mode=/);
-    if (device === "2") assert.match(card.shadowRoot.innerHTML, /Scheduling is disabled/);
+    if (device === "3") assert.match(card.shadowRoot.innerHTML, /Scheduling is disabled/);
     else assert.doesNotMatch(card.shadowRoot.innerHTML, /Scheduling is disabled/);
   }
   card.config.single_device = false;
@@ -247,6 +262,95 @@ test("single-device selector falls back to a native dropdown", () => {
   assert.equal(card.activeDevice, "1");
   assert.match(card.statusHtml(), /Device 1/);
   assert.doesNotMatch(card.statusHtml(), /Device 0/);
+});
+
+test("linked device is selected on load and does not override subsequent manual selection", async () => {
+  const card = cardWith([1, 1]);
+  const devices = card.devices;
+  context.window.location.search = "?heatmiser_device=1";
+  try {
+    card.setConfig({ device: ["0", "1"], single_device: true });
+    card.service = async () => ({ response: { devices } });
+    await card.load();
+    assert.equal(card.activeDevice, "1");
+    card.activeDevice = "0";
+    context.window.location.search = "?heatmiser_device=1&other=value";
+    card.onLocationChanged();
+    assert.equal(card.activeDevice, "0");
+    await card.load(true);
+    assert.equal(card.activeDevice, "0");
+    card.setConfig({ device: ["0", "1"], single_device: false });
+    await card.load();
+    assert.equal(card.activeDevice, "0");
+  } finally {
+    context.window.location.search = "";
+  }
+});
+
+test("location changes select devices without discarding drafts and listeners are removed", () => {
+  const card = cardWith([1, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.loadedConfig = card.config;
+  card.drafts.get("0")[26] = 200;
+  card.connectedCallback();
+  try {
+    context.window.location.search = "?heatmiser_device=1";
+    for (const handler of listeners.get("location-changed")) handler();
+    assert.equal(card.activeDevice, "1");
+    assert.equal(card.drafts.get("0")[26], 200);
+    context.window.location.search = "?heatmiser_device=0";
+    for (const handler of listeners.get("popstate")) handler();
+    assert.equal(card.activeDevice, "0");
+  } finally {
+    card.disconnectedCallback();
+    context.window.location.search = "";
+  }
+  assert.equal(listeners.get("location-changed").size, 0);
+  assert.equal(listeners.get("popstate").size, 0);
+});
+
+test("invalid or unread linked devices show a warning and unread devices can recover", async () => {
+  const card = cardWith([1, 1]);
+  const [first, second] = card.devices;
+  context.window.location.search = "?heatmiser_device=missing";
+  try {
+    card.setConfig({ device: ["0", "1"], single_device: true });
+    assert.match(card.linkWarning, /not configured/);
+    context.window.location.search = "?heatmiser_device=1";
+    card.onLocationChanged();
+    let response = [first, { device: "1", name: "Device 1", type: null, registers: null }];
+    card.service = async () => ({ response: { devices: response } });
+    await card.load();
+    assert.equal(card.activeDevice, "0");
+    assert.match(card.linkWarning, /not available/);
+    response = [first, second];
+    await card.load(true);
+    assert.equal(card.activeDevice, "1");
+    assert.equal(card.linkWarning, "");
+  } finally {
+    context.window.location.search = "";
+  }
+});
+
+test("a link received during an invalid edit waits until the edit is corrected", () => {
+  const card = cardWith([1, 1]);
+  card.config.single_device = true;
+  card.loadedConfig = card.config;
+  card.activeDevice = "0";
+  const field = { dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "36" };
+  card.updateField(field);
+  context.window.location.search = "?heatmiser_device=1";
+  try {
+    card.onLocationChanged();
+    assert.equal(card.activeDevice, "0");
+    field.value = "20";
+    card.updateField(field);
+    assert.equal(card.activeDevice, "1");
+    assert.equal(card.drafts.get("0")[26], 200);
+  } finally {
+    context.window.location.search = "";
+  }
 });
 
 test("timer on segments share the warm thermostat colour and text contrast", () => {
