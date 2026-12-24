@@ -907,8 +907,8 @@ test("rendered slot buttons invoke insertion and removal", () => {
   setDaySlots(card, "0", 1, [[6, 0, 180], [18, 0, 200]]);
   card.editing = { day: 1, device: "0" };
   const html = card.editorHtml([1]);
-  assert.match(html, /<ha-icon-button class="slot-add"[^>]*label="Add period before 2"[^>]*><ha-icon icon="mdi:plus">/);
-  assert.match(html, /<ha-icon-button class="slot-remove"[^>]*label="Remove period 1"[^>]*><ha-icon icon="mdi:minus">/);
+  assert.match(html, /<ha-icon-button class="slot-add"[^>]*label="Add period before 2"[^>]*><ha-icon icon="mdi:arrow-left">/);
+  assert.match(html, /<ha-icon-button class="slot-remove"[^>]*label="Remove period 1"[^>]*><ha-icon icon="mdi:arrow-right">/);
   assert.doesNotMatch(html, /Remove a period to disable/);
   setDaySlots(card, "0", 2, []);
   card.editing.day = 2;

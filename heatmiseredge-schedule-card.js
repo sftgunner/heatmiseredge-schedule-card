@@ -641,16 +641,16 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         const enabled = exists && !hasGaps;
         const disabled = enabled ? "" : " disabled";
         const attrs = `data-device="${heatmiserEscape(device.device)}" data-days="${days.join(",")}" data-period="${period}"`;
-        return `<div class="slot-actions${period === 0 ? " leading" : ""}"><ha-icon-button class="slot-add" data-slot-add="${period}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period before ${period + 1}" title="Add period before ${period + 1}"><ha-icon icon="mdi:plus"></ha-icon></ha-icon-button></div>
+        return `<div class="slot-actions${period === 0 ? " leading" : ""}"><ha-icon-button class="slot-add" data-slot-add="${period}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period before ${period + 1}" title="Add period before ${period + 1}"><ha-icon icon="mdi:arrow-left"></ha-icon></ha-icon-button></div>
         <div class="period"><span>Period ${period + 1}</span>
           ${this.fieldHtml(thermostat ? "Start" : "On", "time", this.formatTime(slot, 0) ?? "", `${attrs} data-field="start"${disabled}`)}
           ${thermostat
             ? this.fieldHtml("Temperature (°C)", "number", slot[2] / 10, `${attrs} data-field="temperature" min="5" max="35" step="0.1"${disabled}`)
             : this.fieldHtml("Off", "time", this.formatTime(slot, 2) ?? "", `${attrs} data-field="end"${disabled}`)}
-          <ha-icon-button class="slot-remove" data-slot-remove="${period}" data-days="${days.join(",")}" ${exists ? "" : "disabled"} label="Remove period ${period + 1}" title="Remove period ${period + 1}"><ha-icon icon="mdi:minus"></ha-icon></ha-icon-button>
+          <ha-icon-button class="slot-remove" data-slot-remove="${period}" data-days="${days.join(",")}" ${exists ? "" : "disabled"} label="Remove period ${period + 1}" title="Remove period ${period + 1}"><ha-icon icon="mdi:arrow-right"></ha-icon></ha-icon-button>
         </div>`;
       }).join("")}
-      <div class="slot-actions trailing${slots.length ? "" : " leading"}"><ha-icon-button class="slot-add" data-slot-add="${slots.length}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period" title="Add period"><ha-icon icon="mdi:plus"></ha-icon></ha-icon-button></div>
+      <div class="slot-actions trailing${slots.length ? "" : " leading"}"><ha-icon-button class="slot-add" data-slot-add="${slots.length}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period" title="Add period"><ha-icon icon="mdi:arrow-left"></ha-icon></ha-icon-button></div>
     </div>`;
   }
 
