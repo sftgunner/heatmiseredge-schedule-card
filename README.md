@@ -87,6 +87,9 @@ loads, the linked device is selected unless you have chosen another device.
 - Click a timeline or its **Edit** button to edit up to six thermostat periods
   or four timer periods.
 - Thermostats use start times and temperatures; timers use on and off times.
+- On iOS, temperatures use the system picker in 0.5 °C increments. Its
+  appearance is determined by iOS. Existing values between increments remain
+  unchanged until a new temperature is selected.
 - The initial thermostat temperature carries over from the previous day.
   Timer bars include overnight periods.
 - Use the green **+** buttons to insert or append periods. New periods use a
@@ -131,8 +134,16 @@ loads, the linked device is selected unless you have chosen another device.
 
 ### Schedule modes
 
-- In single-device mode, the day grouping follows the selected device's mode;
-  group mode warnings and alignment controls are hidden.
+- The **Schedule mode** selector changes the preview immediately; the mode is
+  not written until **Apply**. Selecting the original mode removes that draft.
+  In single-device mode the selector affects only the selected device; in group
+  mode it affects all loaded devices. Stored daily schedules are not changed
+  by selecting a mode.
+- A mode change requires the device's Heatmiser Edge schedule mode select
+  entity to be enabled. Applying writes the mode immediately, before staging
+  any schedule edits. A failure can leave some modes changed; check the
+  devices before retrying.
+- In single-device mode, group mode warnings and alignment controls are hidden.
 - In group mode, the card shows the most detailed mode used by the selected
   devices. If modes differ, devices in less detailed modes may not follow every
   displayed day.
@@ -140,7 +151,8 @@ loads, the linked device is selected unless you have chosen another device.
   the most common mode (the more detailed mode wins a tie). Alignment changes
   modes immediately after confirmation; it does not copy or modify daily
   schedules.
-- A device with scheduling disabled shows a warning. A failed alignment may
+- A disabled schedule shows a warning and previews the stored daily schedules.
+  A failed alignment may
   leave some devices changed; the card reports the error.
 
 ### Device availability

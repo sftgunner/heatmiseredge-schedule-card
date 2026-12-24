@@ -223,6 +223,16 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       devices.some((device) => (this.copyModes.get(device.device)?.mode ?? device.mode) === mode)) ?? 1;
   }
 
+  selectMode(mode) {
+    if (this.busy || this.invalid.size || !HEATMISER_MODE_ORDER.includes(mode)) return;
+    for (const device of this.visibleDevices()) {
+      if (device.mode === mode) this.copyModes.delete(device.device);
+      else this.copyModes.set(device.device, { mode });
+    }
+    this.editing = null;
+    this.render();
+  }
+
   groups() {
     if (this.displayMode() === 2) return [["Every day", [1, 2, 3, 4, 5, 6, 0]]];
     if (this.displayMode() === 0) return [["Weekdays", [1, 2, 3, 4, 5]], ["Weekend", [6, 0]]];
@@ -266,7 +276,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     const distinct = new Set(devices.map(effectiveMode));
     if (distinct.size < 2) {
       return devices.some((device) => effectiveMode(device) === 3)
-        ? `<ha-alert alert-type="warning">Scheduling is disabled on these devices. Change the mode in the device settings to enable it.</ha-alert>` : "";
+        ? `<ha-alert alert-type="warning">Scheduling is disabled in the selected mode. Stored daily schedules are shown below.</ha-alert>` : "";
     }
     const counts = (mode) => devices.filter((device) => device.mode === mode).length;
     const recommended = modes.reduce((best, mode) => counts(mode) > counts(best) ? mode : best, modes[0]);
@@ -288,6 +298,20 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     const tag = customElements.get("ha-input") ? "ha-input" : "input";
     const input = `<${tag} type="${type}" value="${heatmiserEscape(value)}" ${attributes}${tag === "ha-input" ? ` label="${label}"></ha-input>` : ">"}`;
     return tag === "ha-input" ? input : `<label>${label}${input}</label>`;
+  }
+
+  temperatureHtml(value, attributes, disabled) {
+    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (!ios) return this.fieldHtml("Temperature (°C)", "number", value / 10, `${attributes} min="5" max="35" step="0.1"`);
+    const stored = value < 50 || value > 350 || value % 5 !== 0
+      ? `<option value="${heatmiserEscape(value / 10)}" selected disabled>${heatmiserEscape(value / 10)} °C (stored)</option>` : "";
+    const options = Array.from({ length: 61 }, (_, index) => 50 + index * 5).map((temperature) =>
+      `<option value="${temperature / 10}" ${temperature === value ? "selected" : ""}>${(temperature / 10).toFixed(1)} °C</option>`
+    ).join("");
+    const select = `<select aria-label="Temperature (°C)" ${attributes}>${stored}${options}</select>`;
+    if (!customElements.get("ha-picker-field")) return `<label>Temperature (°C)${select}</label>`;
+    return `<div class="native-temperature"><ha-picker-field label="Temperature (°C)" value="${heatmiserEscape(value / 10)} °C" ${disabled} aria-hidden="true" inert></ha-picker-field>${select}</div>`;
   }
 
   visibleDevices() {
@@ -645,7 +669,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         <div class="period"><span>Period ${period + 1}</span>
           ${this.fieldHtml(thermostat ? "Start" : "On", "time", this.formatTime(slot, 0) ?? "", `${attrs} data-field="start"${disabled}`)}
           ${thermostat
-            ? this.fieldHtml("Temperature (°C)", "number", slot[2] / 10, `${attrs} data-field="temperature" min="5" max="35" step="0.1"${disabled}`)
+            ? this.temperatureHtml(slot[2], `${attrs} data-field="temperature"${disabled}`, disabled)
             : this.fieldHtml("Off", "time", this.formatTime(slot, 2) ?? "", `${attrs} data-field="end"${disabled}`)}
           <ha-icon-button class="slot-remove" data-slot-remove="${period}" data-days="${days.join(",")}" ${exists ? "" : "disabled"} label="Remove period ${period + 1}" title="Remove period ${period + 1}"><ha-icon icon="mdi:arrow-right"></ha-icon></ha-icon-button>
         </div>`;
@@ -698,6 +722,22 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       `<label>Device <select id="device-selector">${this.devices.map((device) =>
         `<option value="${heatmiserEscape(device.device)}" ${device.device === this.activeDevice ? "selected" : ""}>${heatmiserEscape(device.name)}</option>`
       ).join("")}</select></label>`;
+    const modes = new Set(this.visibleDevices().map((device) => this.copyModes.get(device.device)?.mode ?? device.mode));
+    const selectedMode = modes.size === 1 ? [...modes][0] : null;
+    const modeLabel = selectedMode === null ? "Mixed modes" : (HEATMISER_MODES[selectedMode] ?? "Unknown mode");
+    const modeScope = !this.config.single_device && this.devices.length > 1 ? " (all loaded devices)" : "";
+    const haDropdown = Boolean(customElements.get("ha-dropdown") && customElements.get("ha-dropdown-item"));
+    const modeSelector = haDropdown ? `<ha-dropdown id="mode-menu" placement="bottom-start">
+      <ha-button id="schedule-mode" slot="trigger" appearance="plain" size="s" aria-label="Schedule mode${modeScope}: ${heatmiserEscape(modeLabel)}" ${this.busy || this.invalid.size ? "disabled" : ""}>
+        Schedule mode: ${heatmiserEscape(modeLabel)}<ha-icon slot="end" icon="mdi:menu-down"></ha-icon>
+      </ha-button>
+      ${HEATMISER_MODE_ORDER.map((mode) => `<ha-dropdown-item value="${mode}" ${mode === selectedMode ? "selected" : ""}>${HEATMISER_MODES[mode]}</ha-dropdown-item>`).join("")}
+    </ha-dropdown>` : `<label class="mode-selector">Schedule mode${modeScope}
+      <select id="schedule-mode" ${this.busy || this.invalid.size ? "disabled" : ""}>
+        ${selectedMode === null ? `<option value="" selected disabled>Mixed modes</option>` : ""}
+        ${HEATMISER_MODE_ORDER.map((mode) => `<option value="${mode}" ${mode === selectedMode ? "selected" : ""}>${HEATMISER_MODES[mode]}</option>`).join("")}
+      </select>
+    </label>`;
     this.shadowRoot.innerHTML = `<style>
       .schedule-header { position: var(--heatmiser-schedule-header-position, static); top: 0; z-index: 1;
         display: flex; align-items: center; gap: 12px;
@@ -746,10 +786,19 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       .slot-add { color: color-mix(in srgb, var(--success-color, #2e7d32) 65%, var(--primary-text-color, #222)); }
       .slot-remove { color: color-mix(in srgb, var(--error-color, #db4437) 65%, var(--primary-text-color, #222)); }
       .slot-add[disabled], .slot-remove[disabled] { color: var(--disabled-text-color, #777); }
-      ha-input, .period label, .period input { min-width: 0; width: 100%; box-sizing: border-box; }
+      ha-input, .period label, .period input, .period select, .native-temperature { min-width: 0; width: 100%; box-sizing: border-box; }
       .period label { display: grid; gap: 4px; font-size: 0.9em; }
-      .period input { color: var(--primary-text-color); background: var(--secondary-background-color); border: 1px solid var(--divider-color); border-radius: 4px; padding: 8px; }
+      .period input, .period select { color: var(--primary-text-color); background: var(--secondary-background-color); border: 1px solid var(--divider-color); border-radius: 4px; padding: 8px; }
+      .native-temperature { position: relative; padding-bottom: var(--ha-input-padding-bottom, var(--ha-space-2, 8px)); }
+      .native-temperature ha-picker-field { display: block; pointer-events: none; }
+      .native-temperature select { position: absolute; top: 0; left: 0; right: 0;
+        bottom: var(--ha-input-padding-bottom, var(--ha-space-2, 8px)); height: auto; opacity: 0; cursor: pointer; }
+      .native-temperature:focus-within ha-picker-field { outline: 2px solid var(--primary-color); outline-offset: 2px; }
       ha-selector { display: block; margin: 12px 0; }
+      .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+      .mode-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: .9em; color: var(--secondary-text-color); }
+      .mode-selector select { color: var(--primary-text-color); background: var(--secondary-background-color);
+        border: 1px solid var(--divider-color); border-radius: 4px; padding: 8px; }
       ha-alert { display: block; margin: 12px 0; }
       #synchronise[hidden] { display: none; }
       #copy-dialog { box-sizing: border-box; width: min(560px, calc(100vw - 32px)); max-height: min(90dvh, 800px);
@@ -785,9 +834,11 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       ${!this.devices.length ? `<div id="statuses">${this.statusHtml()}</div><p>${!this.config.device.length ? "Select Heatmiser Edge devices in the card editor." : this.loadedConfig ? "No cached schedules are available yet." : "Loading cached schedules…"}</p>` : `
         ${this.config.single_device && this.devices.length > 1 ? deviceSelector : ""}
         <div id="statuses">${this.statusHtml()}</div>
-        ${this.modeHtml()}
+        <div class="toolbar">${modeSelector}
         ${this.config.single_device && this.visibleDevices()[0] && this.copyTargets(this.visibleDevices()[0]).length ? `<ha-button id="copy" ${this.busy || this.invalid.size || this.copyModes.size ? "disabled" : ""}>Copy schedule to other devices</ha-button>${this.copyModes.size ? "<p>Apply the pending mode changes before making another copy.</p>" : ""}` : ""}
         ${!this.config.single_device && this.devices.length > 1 ? `<ha-button id="synchronise" ${!this.hasDiscrepancies() ? "hidden" : ""} ${this.busy || this.invalid.size ? "disabled" : ""}>Synchronise across the group</ha-button>` : ""}
+        </div>
+        ${this.modeHtml()}
         <div class="days">${this.daysHtml()}</div>
       `}
     </div>${this.copyDialogHtml()}</ha-card>`;
@@ -813,6 +864,9 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         }
       });
     }
+    const modeControl = this.shadowRoot.querySelector(haDropdown ? "#mode-menu" : "#schedule-mode");
+    modeControl?.addEventListener(haDropdown ? "wa-select" : "change", (event) =>
+      this.selectMode(Number(haDropdown ? event.detail.item.value : modeControl.value)));
     this.shadowRoot.querySelectorAll("[data-field]").forEach((field) => {
       field.addEventListener("input", () => this.updateField(field));
       field.addEventListener("change", () => this.updateField(field));
@@ -873,6 +927,9 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       else this.invalid.delete(key);
     }
     if (values) {
+      if (kind === "temperature" && field.previousElementSibling?.localName === "ha-picker-field") {
+        field.previousElementSibling.value = `${values[0] / 10} °C`;
+      }
       for (const device of devices) {
         const draft = this.drafts.get(device.device);
         const daySize = device.type === "thermostat" ? 24 : 16;
@@ -896,6 +953,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }
     const selector = this.shadowRoot.querySelector("#device-selector");
     if (selector) selector.disabled = this.busy || this.invalid.size > 0;
+    const modeSelector = this.shadowRoot.querySelector("#schedule-mode");
+    if (modeSelector) modeSelector.disabled = this.busy || this.invalid.size > 0;
     const copy = this.shadowRoot.querySelector("#copy");
     if (copy) copy.disabled = this.busy || this.invalid.size > 0 || this.copyModes.size > 0;
     if (hadInvalid && this.linkDevice !== null && !this.invalid.size && !this.busy) {
@@ -929,6 +988,13 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }
   }
 
+  scheduleModeEntity(device, entries) {
+    const matches = entries.filter((entry) => entry.device_id === device && entry.platform === "heatmiser_edge" &&
+      entry.entity_id.startsWith("select.") && entry.unique_id?.endsWith("_select_28") && !entry.disabled_by);
+    if (matches.length !== 1) throw new Error(`Schedule mode entity unavailable for ${this.devices.find((item) => item.device === device)?.name ?? device}.`);
+    return matches[0].entity_id;
+  }
+
   async apply() {
     if (this.busy || this.invalid.size || !this.isDirty()) return;
     const updates = this.devices.map((device) => ({
@@ -941,22 +1007,36 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }));
     this.busy = true;
     this.revision++;
-    this.shadowRoot.querySelectorAll("[data-field], [data-slot-add], [data-slot-remove], [data-mode], [data-edit-day], #apply, #copy, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
+    this.shadowRoot.querySelectorAll("[data-field], .native-temperature ha-picker-field, [data-slot-add], [data-slot-remove], [data-mode], [data-edit-day], #apply, #copy, #synchronise, #device-selector, #schedule-mode").forEach((element) => { element.disabled = true; });
     let modeAttempted = false, stageAttempted = false;
     try {
       if (this.copyModes.size) {
         await this.checkCopyModes(updates);
         if (this.copyModes.size) {
           const pending = [...this.copyModes.entries()];
-          const { source, mode } = pending[0][1];
-          modeAttempted = true;
-          await this.service("align_schedule_modes", { devices: [source, ...pending.map(([id]) => id)], mode });
+          const copied = pending.filter(([, change]) => change.source &&
+            this.devices.some((device) => device.device === change.source && device.mode === change.mode));
+          const direct = pending.filter((entry) => !copied.includes(entry));
+          const entries = direct.length ? await this._hass.callWS({ type: "config/entity_registry/list" }) : [];
+          const entities = direct.map(([id, change]) => ({ change, entity: this.scheduleModeEntity(id, entries) }));
+          if (copied.length) {
+            const { source, mode } = copied[0][1];
+            modeAttempted = true;
+            await this.service("align_schedule_modes", { devices: [source, ...copied.map(([id]) => id)], mode });
+          }
+          for (const { entity, change } of entities) {
+            modeAttempted = true;
+            await this._hass.callWS({ type: "call_service", domain: "select", service: "select_option",
+              service_data: { entity_id: entity, option: HEATMISER_MODES[change.mode] } });
+          }
           await this.checkCopyModes(updates, true);
         }
         updates.forEach((update) => { update.expected_mode = this.devices.find((device) => device.device === update.device).mode; });
       }
-      stageAttempted = true;
-      await this.service("stage_schedules", { updates });
+      if (updates.some((update) => update.changes.length)) {
+        stageAttempted = true;
+        await this.service("stage_schedules", { updates });
+      }
       for (const device of this.devices) {
         device.registers = this.drafts.get(device.device).slice();
         if (updates.some((update) => update.device === device.device && update.changes.length)) device.pending = true;
@@ -977,7 +1057,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     if (!window.confirm(`Switch all loaded devices to ${HEATMISER_MODES[mode]} now? Daily schedule registers will not be changed, so the active schedule may change.`)) return;
     this.busy = true;
     this.revision++;
-    this.shadowRoot.querySelectorAll("[data-field], [data-mode], [data-edit-day], #apply, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
+    this.shadowRoot.querySelectorAll("[data-field], .native-temperature ha-picker-field, [data-mode], [data-edit-day], #apply, #synchronise, #device-selector, #schedule-mode").forEach((element) => { element.disabled = true; });
     try {
       await this.service("align_schedule_modes", { devices: this.devices.map((device) => device.device), mode });
       this.busy = false;

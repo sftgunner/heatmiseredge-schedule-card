@@ -19,6 +19,7 @@ const context = vm.createContext({
     },
     removeEventListener: (type, handler) => listeners.get(type)?.delete(handler),
   },
+  navigator: { userAgent: "Desktop", platform: "Linux", maxTouchPoints: 0 },
   URLSearchParams, setInterval, clearInterval,
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../heatmiseredge-schedule-card.js"), "utf8"), context);
@@ -93,6 +94,169 @@ test("apply is in the header and follows the edit state", () => {
   card.render();
   assert.match(card.shadowRoot.innerHTML, /id="apply" disabled/);
   assert.match(card.shadowRoot.innerHTML, /Correct invalid values before applying/);
+});
+
+test("schedule mode selector previews drafts for visible devices and can revert them", () => {
+  const card = cardWith([1, 0]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.render = Card.prototype.render;
+  const selector = { value: "2", addEventListener: (name, handler) => { selector[name] = handler; } };
+  card.shadowRoot.querySelector = (query) => query === "#schedule-mode" ? selector : null;
+  card.render();
+  assert.match(card.shadowRoot.innerHTML, /Schedule mode[\s\S]*value="1" selected/);
+  selector.change();
+  assert.deepEqual(Array.from(card.groups(), ([name]) => name), ["Every day"]);
+  assert.equal(card.devices[0].mode, 1);
+  assert.equal(card.devices[1].mode, 0);
+  assert.equal(card.isDirty(), true);
+  assert.match(card.shadowRoot.innerHTML, /value="2" selected/);
+  card.activeDevice = "1";
+  assert.deepEqual(Array.from(card.groups(), ([name]) => name), ["Weekdays", "Weekend"]);
+  card.activeDevice = "0";
+  selector.value = "1";
+  selector.change();
+  assert.equal(card.isDirty(), false);
+  assert.equal(card.groups().length, 7);
+});
+
+test("Home Assistant mode menu stages a selection and supports mixed modes", () => {
+  const get = context.customElements.get;
+  context.customElements.get = (name) => ["ha-dropdown", "ha-dropdown-item"].includes(name);
+  try {
+    const card = cardWith([1, 0]);
+    card.render = Card.prototype.render;
+    const menu = { addEventListener: (name, handler) => { menu[name] = handler; } };
+    card.shadowRoot.querySelector = (query) => query === "#mode-menu" ? menu : null;
+    card.render();
+    assert.match(card.shadowRoot.innerHTML, /Schedule mode \(all loaded devices\): Mixed modes/);
+    menu["wa-select"]({ detail: { item: { value: "2" } } });
+    assert.deepEqual(Array.from(card.groups(), ([name]) => name), ["Every day"]);
+    assert.match(card.shadowRoot.innerHTML, /Schedule mode: 24 hour/);
+    assert.ok(card.isDirty());
+  } finally {
+    context.customElements.get = get;
+  }
+});
+
+test("group mode selection stages all loaded devices without changing schedule registers", () => {
+  const card = cardWith([1, 0]);
+  Card.prototype.render.call(card);
+  assert.match(card.shadowRoot.innerHTML, /Mixed modes/);
+  const before = card.devices.map((device) => card.drafts.get(device.device).slice());
+  card.selectMode(2);
+  assert.deepEqual(Array.from(card.groups(), ([name]) => name), ["Every day"]);
+  assert.deepEqual(card.devices.map((device) => device.mode), [1, 0]);
+  assert.deepEqual(card.devices.map((device) => card.drafts.get(device.device)), before);
+  assert.equal(card.copyModes.size, 2);
+  card.selectMode(3);
+  assert.match(card.modeHtml(), /Scheduling is disabled/);
+});
+
+test("mode-only apply resolves device entities, writes selected modes and skips schedule staging", async () => {
+  const card = cardWith([1, 0]);
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  const calls = [];
+  card.service = async (service) => {
+    calls.push(service);
+    assert.equal(service, "get_schedules");
+    return { response: { devices: remote } };
+  };
+  card._hass = { callWS: async (request) => {
+    calls.push(request.type);
+    if (request.type === "config/entity_registry/list") return card.devices.map((device) => ({
+      device_id: device.device, platform: "heatmiser_edge", entity_id: `select.renamed_${device.device}`,
+      unique_id: `device${device.device}_select_28`, disabled_by: null,
+    }));
+    assert.equal(request.domain, "select");
+    assert.equal(request.service_data.option, "24 hour");
+    remote[Number(request.service_data.entity_id.at(-1))].mode = 2;
+  } };
+  card.selectMode(2);
+  assert.deepEqual(calls, []);
+  await card.apply();
+  assert.equal(card.error, "");
+  assert.deepEqual(calls, ["get_schedules", "config/entity_registry/list",
+    "call_service", "call_service", "get_schedules"]);
+  assert.deepEqual(card.devices.map((device) => device.mode), [2, 2]);
+  assert.equal(card.isDirty(), false);
+});
+
+test("mode and register drafts survive partial failures and retry with the confirmed mode", async () => {
+  const card = cardWith([1, 1]);
+  card.selectMode(0);
+  card.drafts.get("0")[26] = 200;
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  let fail = true;
+  let staged;
+  card.service = async (service, data) => {
+    if (service === "get_schedules") return { response: { devices: remote } };
+    staged = data.updates;
+  };
+  card._hass = { callWS: async (request) => {
+    if (request.type === "config/entity_registry/list") return card.devices.map((device) => ({
+      device_id: device.device, platform: "heatmiser_edge", entity_id: `select.device_${device.device}`,
+      unique_id: `device${device.device}_select_28`,
+    }));
+    const id = Number(request.service_data.entity_id.at(-1));
+    if (id === 1 && fail) { fail = false; throw new Error("offline"); }
+    remote[id].mode = 0;
+  } };
+  await card.apply();
+  assert.match(card.error, /Some schedule modes may already have changed/);
+  assert.equal(card.isDirty(), true);
+  assert.equal(staged, undefined);
+  await card.apply();
+  assert.equal(card.error, "");
+  assert.equal(card.isDirty(), false);
+  assert.equal(staged[0].expected_mode, 0);
+  assert.equal(staged[0].changes[0].value, 200);
+});
+
+test("missing schedule mode entity blocks all writes and preserves drafts", async () => {
+  const card = cardWith([1, 1]);
+  card.selectMode(2);
+  card.service = async () => ({ response: { devices: card.devices } });
+  let writes = 0;
+  card._hass = { callWS: async (request) => {
+    if (request.type === "config/entity_registry/list") return [];
+    writes++;
+  } };
+  await card.apply();
+  assert.equal(writes, 0);
+  assert.match(card.error, /Schedule mode entity unavailable/);
+  assert.equal(card.isDirty(), true);
+});
+
+test("changing a copy source mode preserves the copied destination mode", async () => {
+  const card = cardWith([1, 0]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1"]) };
+  card.copySchedule();
+  card.selectMode(2);
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  const calls = [];
+  card.service = async (service, data) => {
+    calls.push(service);
+    if (service === "get_schedules") return { response: { devices: remote } };
+    if (service === "align_schedule_modes") remote[1].mode = data.mode;
+    if (service === "stage_schedules") {
+      assert.deepEqual(Array.from(data.updates, (update) => update.expected_mode), [2, 1]);
+    }
+  };
+  card._hass = { callWS: async (request) => {
+    if (request.type === "config/entity_registry/list") return [{
+      device_id: "0", platform: "heatmiser_edge", entity_id: "select.source",
+      unique_id: "source_select_28",
+    }];
+    calls.push(request.service);
+    remote[0].mode = 2;
+  } };
+  await card.apply();
+  assert.equal(card.error, "");
+  assert.deepEqual(calls, ["get_schedules", "align_schedule_modes", "select_option", "get_schedules", "stage_schedules"]);
+  assert.deepEqual(card.devices.map((device) => device.mode), [2, 1]);
 });
 
 test("single-device status shows heating or idle and warns only when power is off", () => {
@@ -181,6 +345,53 @@ test("editor describes one device without the group editing message", () => {
   group.activeDevice = "0";
   assert.match(group.editorHtml([1]), /Editing Device 0/);
   assert.doesNotMatch(group.editorHtml([1]), /Editing all/);
+});
+
+test("iOS temperature selector offers half-degree steps and preserves non-step stored values", () => {
+  const card = cardWith([1]);
+  card.editing = { day: 1, device: "0" };
+  card.drafts.get("0")[26] = 213;
+  for (const navigator of [
+    { userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 5 },
+    { userAgent: "Macintosh", platform: "MacIntel", maxTouchPoints: 5 },
+  ]) {
+    context.navigator = navigator;
+    const html = card.editorHtml([1]);
+    const selector = html.match(/<select [^>]*data-field="temperature"[^>]*>[\s\S]*?<\/select>/)[0];
+    assert.match(selector, /value="21\.3" selected disabled>21\.3 °C \(stored\)/);
+    const values = [...selector.matchAll(/<option value="([^"]+)"/g)].map((match) => Number(match[1]));
+    assert.deepEqual(values.slice(1), Array.from({ length: 61 }, (_, index) => 5 + index / 2));
+    card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "21.5" });
+    assert.equal(card.drafts.get("0")[26], 215);
+    assert.equal(card.devices[0].registers[26], 0);
+    card.drafts.get("0")[26] = 213;
+  }
+  context.navigator = { userAgent: "Desktop", platform: "Linux", maxTouchPoints: 0 };
+  assert.match(card.editorHtml([1]), /type="number"[^>]*data-field="temperature"[^>]*step="0.1"/);
+});
+
+test("iOS temperature uses the Home Assistant field appearance with a native select", () => {
+  const get = context.customElements.get;
+  context.customElements.get = (name) => name === "ha-picker-field";
+  context.navigator = { userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 5 };
+  try {
+    const card = cardWith([1]);
+    card.editing = { day: 1, device: "0" };
+    card.drafts.get("0")[26] = 200;
+    const html = card.editorHtml([1]);
+    assert.match(html, /<ha-picker-field label="Temperature \(°C\)" value="20 °C"[^>]*aria-hidden="true" inert><\/ha-picker-field><select aria-label="Temperature \(°C\)"/);
+    const picker = { localName: "ha-picker-field", value: "20 °C" };
+    card.updateField({
+      dataset: { device: "0", days: "1", period: "0", field: "temperature" },
+      value: "20.5", previousElementSibling: picker,
+    });
+    assert.equal(picker.value, "20.5 °C");
+    assert.equal(card.drafts.get("0")[26], 205);
+    assert.equal(card.devices[0].registers[26], 0);
+  } finally {
+    context.customElements.get = get;
+    context.navigator = { userAgent: "Desktop", platform: "Linux", maxTouchPoints: 0 };
+  }
 });
 
 test("weekday edits only change the selected field and preserve other days", () => {
