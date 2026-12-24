@@ -113,6 +113,22 @@ loads, the linked device is selected unless you have chosen another device.
   for each stored day. Ties use the first configured device. Synchronisation
   does not change schedule modes and still requires **Apply**.
 
+### Copying between devices
+
+- In single-device mode, **Copy schedule to other devices** previews the
+  selected device's day groups and lets you choose groups and destinations.
+  Thermostats can only be copied to thermostats, and timers to timers.
+- Each stored day in a selected group is copied separately, even if its preview
+  shows only the first day. Unselected days and destination reserved registers
+  are preserved. The dialog warns if selected days contain existing drafts.
+- Copying drafts both schedules and any required destination mode changes.
+  The dialog names every selected destination whose mode will change. Apply
+  pending mode changes before starting another copy.
+- On **Apply**, modes change immediately, then schedule registers are staged.
+  These operations are not atomic: an error can leave some modes changed or
+  schedule staging unconfirmed. Check the devices before retrying. Changing a
+  mode may also affect how unselected stored days are used.
+
 ### Schedule modes
 
 - In single-device mode, the day grouping follows the selected device's mode;

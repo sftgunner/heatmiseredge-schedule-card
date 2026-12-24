@@ -279,6 +279,165 @@ test("mode alignment targets only loaded devices", async () => {
   assert.equal(card.error, "");
 });
 
+test("copy dialog offers only matching types and names selected mode changes and overwritten drafts", () => {
+  const card = cardWith([0, 1, 0, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.devices[3].type = "timer";
+  card.drafts.get("1")[26] = 123;
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1", "2", "3"]) };
+  const html = card.copyDialogHtml();
+  assert.match(html, /Weekdays/);
+  assert.match(html, /Weekend/);
+  assert.match(html, /Schedule mode will be overwritten.*Device 1/);
+  assert.match(html, /Existing draft edits.*Device 1/);
+  assert.doesNotMatch(html, /data-copy-target="3"/);
+  assert.match(html, /class="copy-preview"/);
+  assert.doesNotMatch(html, /class="copy-preview"[^>]*>[^<]*\d/);
+});
+
+test("copy drafts selected grouped days separately, compacts slots, preserves target reserved values and other days", () => {
+  const card = cardWith([0, 1, 0]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  for (let day = 0; day < 7; day++) {
+    for (let slot = 0; slot < 6; slot++) {
+      card.drafts.get("0")[day * 24 + slot * 4] = 24;
+      card.drafts.get("1")[day * 24 + slot * 4 + 3] = 900 + slot;
+    }
+    card.drafts.get("0")[day * 24 + 8] = day + 6;
+    card.drafts.get("0")[day * 24 + 10] = 200 + day;
+  }
+  const oldSunday = card.drafts.get("1").slice(0, 24);
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1"]) };
+  card.copySchedule();
+  for (let day = 1; day <= 5; day++) {
+    const target = card.drafts.get("1");
+    assert.equal(target[day * 24], day + 6);
+    assert.equal(target[day * 24 + 2], 200 + day);
+    assert.equal(target[day * 24 + 3], 900);
+    assert.equal(target[day * 24 + 4], 24);
+    assert.equal(target[day * 24 + 5], 0);
+    assert.equal(target[day * 24 + 7], 901);
+    assert.ok(card.slotChanges.get("1").has(day));
+  }
+  assert.deepEqual(card.drafts.get("1").slice(0, 24), oldSunday);
+  assert.equal(card.copyModes.get("1").mode, 0);
+  assert.equal(card.isDirty(), true);
+  assert.equal(card.drafts.get("2")[24], 0);
+});
+
+test("timer copy preserves type boundaries and disables unused on and off times", () => {
+  const card = cardWith([2, 2, 2], "timer");
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.devices[2].type = "thermostat";
+  for (let day = 0; day < 7; day++) {
+    const source = card.drafts.get("0");
+    for (let slot = 0; slot < 4; slot++) source[day * 16 + slot * 4] = 24;
+    source.splice(day * 16 + 8, 4, 8, 30, 10, 15);
+  }
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1", "2"]) };
+  card.copySchedule();
+  for (let day = 0; day < 7; day++) {
+    assert.deepEqual(card.drafts.get("1").slice(day * 16, day * 16 + 8), [8, 30, 10, 15, 24, 0, 24, 0]);
+  }
+  assert.equal(card.slotChanges.has("2"), false);
+});
+
+test("copy aligns modes only on apply, then stages all selected registers using the new mode", async () => {
+  const card = cardWith([1, 0, 1]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.drafts.get("0")[24] = 7;
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1", "2"]) };
+  card.copySchedule();
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  const calls = [];
+  card.service = async (service, data) => {
+    calls.push({ service, data });
+    if (service === "get_schedules") return { response: { devices: remote } };
+    if (service === "align_schedule_modes") remote[1].mode = data.mode;
+  };
+  assert.equal(calls.length, 0);
+  await card.apply();
+  assert.deepEqual(calls.map((call) => call.service), ["get_schedules", "align_schedule_modes", "get_schedules", "stage_schedules"]);
+  const update = calls[3].data.updates.find((item) => item.device === "1");
+  assert.equal(update.expected_mode, 1);
+  assert.equal(update.changes.length, 24);
+  assert.equal(card.isDirty(), false);
+  assert.equal(card.devices[1].mode, 1);
+});
+
+test("copy handles partial mode failures without losing drafts and reconciles on retry", async () => {
+  const card = cardWith([1, 0, 2]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1", "2"]) };
+  card.copySchedule();
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  let first = true;
+  const calls = [];
+  card.service = async (service, data) => {
+    calls.push(service);
+    if (service === "get_schedules") return { response: { devices: remote } };
+    if (service === "align_schedule_modes") {
+      if (first) { first = false; remote[1].mode = 1; throw new Error("offline"); }
+      assert.deepEqual(Array.from(data.devices), ["0", "2"]);
+      remote[2].mode = 1;
+    }
+  };
+  await card.apply();
+  assert.match(card.error, /Some schedule modes may already have changed/);
+  assert.ok(card.isDirty());
+  assert.ok(!calls.includes("stage_schedules"));
+  await card.apply();
+  assert.equal(card.error, "");
+  assert.equal(card.isDirty(), false);
+  assert.equal(card.devices[1].mode, 1);
+  assert.equal(card.devices[2].mode, 1);
+});
+
+test("copy detects stale modes and registers before changing any mode", async () => {
+  for (const conflict of ["mode", "register"]) {
+    const card = cardWith([1, 0]);
+    card.config.single_device = true;
+    card.activeDevice = "0";
+    card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1"]) };
+    card.copySchedule();
+    const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+    if (conflict === "mode") remote[0].mode = 2;
+    else remote[1].registers[24] = 12;
+    card.service = async (service) => {
+      assert.equal(service, "get_schedules");
+      return { response: { devices: remote } };
+    };
+    await card.apply();
+    assert.match(card.error, /changed/);
+    assert.ok(card.isDirty());
+  }
+});
+
+test("a staging failure after alignment retains schedule drafts and the updated mode", async () => {
+  const card = cardWith([1, 0]);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  card.copyDialog = { source: "0", days: new Set([1]), targets: new Set(["1"]) };
+  card.copySchedule();
+  const remote = card.devices.map((device) => ({ ...device, registers: device.registers.slice() }));
+  card.service = async (service) => {
+    if (service === "get_schedules") return { response: { devices: remote } };
+    if (service === "align_schedule_modes") remote[1].mode = 1;
+    if (service === "stage_schedules") throw new Error("disconnected");
+  };
+  await card.apply();
+  assert.match(card.error, /Some schedule modes may already have changed/);
+  assert.match(card.error, /staging could not be confirmed/);
+  assert.equal(card.devices[1].mode, 1);
+  assert.equal(card.copyModes.size, 0);
+  assert.ok(card.isDirty());
+});
+
 test("invalid temperatures prevent applying and preserve the original draft", async () => {
   const card = cardWith([1]);
   card.updateField({ dataset: { device: "0", days: "1", period: "0", field: "temperature" }, value: "36" });

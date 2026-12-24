@@ -21,6 +21,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.unreadDevices = [];
     this.drafts = new Map();
     this.slotChanges = new Map();
+    this.copyModes = new Map();
+    this.copyDialog = null;
     this.invalid = new Set();
     this.busy = false;
     this.error = "";
@@ -69,6 +71,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.unreadDevices = [];
     this.drafts.clear();
     this.slotChanges.clear();
+    this.copyModes.clear();
+    this.copyDialog = null;
     this.invalid.clear();
     this.editing = null;
     this.error = "";
@@ -121,7 +125,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   applyLinkedDevice() {
-    if (this.linkDevice === null || this.busy || this.invalid.size) return false;
+    if (this.linkDevice === null || this.busy || this.invalid.size || this.copyDialog) return false;
     if (!this.config.device.includes(this.linkDevice)) {
       this.linkWarning = "The linked device is not configured in this schedule card.";
       this.linkDevice = null;
@@ -167,7 +171,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
               (device.type === null && device.registers === null)))) {
         throw new Error("The integration returned an invalid schedule response.");
       }
-      const preserve = this.busy || this.isDirty() || this.invalid.size > 0;
+      const preserve = this.busy || this.isDirty() || this.invalid.size > 0 || this.copyDialog;
       if (preserve) {
         for (const device of this.devices) {
           const current = devices.find((item) => item.device === device.device);
@@ -207,7 +211,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   isDirty() {
-    return this.slotChanges.size > 0 || this.devices.some((device) => {
+    return this.copyModes.size > 0 || this.slotChanges.size > 0 || this.devices.some((device) => {
       const draft = this.drafts.get(device.device);
       return draft && draft.some((value, index) => value !== device.registers[index]);
     });
@@ -215,7 +219,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
 
   displayMode() {
     const devices = this.visibleDevices();
-    return HEATMISER_MODE_ORDER.find((mode) => mode !== 3 && devices.some((device) => device.mode === mode)) ?? 1;
+    return HEATMISER_MODE_ORDER.find((mode) => mode !== 3 &&
+      devices.some((device) => (this.copyModes.get(device.device)?.mode ?? device.mode) === mode)) ?? 1;
   }
 
   groups() {
@@ -256,10 +261,11 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
 
   modeHtml() {
     const devices = this.visibleDevices();
-    const modes = HEATMISER_MODE_ORDER.filter((mode) => devices.some((device) => device.mode === mode));
-    const distinct = new Set(devices.map((device) => device.mode));
+    const effectiveMode = (device) => this.copyModes.get(device.device)?.mode ?? device.mode;
+    const modes = HEATMISER_MODE_ORDER.filter((mode) => devices.some((device) => effectiveMode(device) === mode));
+    const distinct = new Set(devices.map(effectiveMode));
     if (distinct.size < 2) {
-      return devices.some((device) => device.mode === 3)
+      return devices.some((device) => effectiveMode(device) === 3)
         ? `<ha-alert alert-type="warning">Scheduling is disabled on these devices. Change the mode in the device settings to enable it.</ha-alert>` : "";
     }
     const counts = (mode) => devices.filter((device) => device.mode === mode).length;
@@ -442,6 +448,88 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         if (changed) this.markSlotChange(device, day);
       }
     }
+    this.editing = null;
+    this.render();
+  }
+
+  copyTargets(source) {
+    return this.devices.filter((device) => device.device !== source.device && device.type === source.type);
+  }
+
+  openCopy() {
+    const source = this.visibleDevices()[0];
+    if (!this.config.single_device || !source || this.busy || this.invalid.size ||
+        this.copyModes.size || !this.copyTargets(source).length) return;
+    this.copyDialog = { source: source.device, days: new Set(), targets: new Set() };
+    this.render();
+  }
+
+  copyWarningHtml() {
+    if (!this.copyDialog) return "";
+    const source = this.devices.find((device) => device.device === this.copyDialog.source);
+    if (!source) return "";
+    const targets = this.copyTargets(source).filter((device) => this.copyDialog.targets.has(device.device));
+    const changedModes = targets.filter((device) => device.mode !== source.mode);
+    const days = this.groups().filter(([, group]) => this.copyDialog.days.has(group[0])).flatMap(([, group]) => group);
+    const overwritten = targets.filter((device) => days.some((day) => {
+      const size = device.type === "thermostat" ? 24 : 16;
+      const start = day * size;
+      return this.slotChanges.get(device.device)?.has(day) ||
+        this.drafts.get(device.device).slice(start, start + size)
+          .some((value, index) => value !== device.registers[start + index]);
+    }));
+    return `${changedModes.length ? `<ha-alert alert-type="warning">Schedule mode will be overwritten with ${heatmiserEscape(HEATMISER_MODES[source.mode] ?? "Unknown mode")} for: ${changedModes.map((device) => heatmiserEscape(device.name)).join(", ")}. Unselected days remain unchanged. Mode changes happen immediately on Apply and may partially succeed.</ha-alert>` : ""}
+      ${overwritten.length ? `<ha-alert alert-type="warning">Existing draft edits on selected days will be overwritten for: ${overwritten.map((device) => heatmiserEscape(device.name)).join(", ")}.</ha-alert>` : ""}`;
+  }
+
+  copyDialogHtml() {
+    if (!this.copyDialog) return "";
+    const source = this.devices.find((device) => device.device === this.copyDialog.source);
+    if (!source) return "";
+    const groups = this.groups();
+    return `<dialog id="copy-dialog" aria-labelledby="copy-title">
+      <h2 id="copy-title">Copy schedule from ${heatmiserEscape(source.name)}</h2>
+      <p>Select days and ${source.type === "timer" ? "timers" : "thermostats"}. Changes remain drafts until Apply.</p>
+      <fieldset><legend>Days</legend>${groups.map(([name, days]) => {
+        const bars = this.segments(source, days[0]).map(({ start, end, value }) => {
+          const color = source.type === "timer" ? (value ? "timer-on" : "timer-off") :
+            value === null ? "unknown" : value < 150 ? "cold" : value < 190 ? "cool" : value < 230 ? "warm" : "hot";
+          return `<span class="segment ${color}" style="width:${(end - start) / 14.4}%"></span>`;
+        }).join("");
+        return `<label class="copy-day"><input type="checkbox" data-copy-day="${days[0]}" ${this.copyDialog.days.has(days[0]) ? "checked" : ""}><span>${heatmiserEscape(name)}</span><span class="copy-preview" aria-hidden="true">${bars}</span></label>
+          ${this.hasGroupedDayDifferences(days) ? `<div class="group-warning">Stored days differ; the preview shows ${HEATMISER_DAYS.find(([, day]) => day === days[0])[0]}. Each stored day is copied separately.</div>` : ""}`;
+      }).join("")}</fieldset>
+      <fieldset><legend>Copy to</legend>${this.copyTargets(source).map((device) =>
+        `<label class="copy-target"><input type="checkbox" data-copy-target="${heatmiserEscape(device.device)}" ${this.copyDialog.targets.has(device.device) ? "checked" : ""}>${heatmiserEscape(device.name)}</label>`
+      ).join("")}</fieldset>
+      <div id="copy-warnings" role="status">${this.copyWarningHtml()}</div>
+      <div class="copy-actions"><ha-button id="copy-cancel" appearance="plain">Cancel</ha-button><ha-button id="copy-confirm" ${this.copyDialog.days.size && this.copyDialog.targets.size ? "" : "disabled"}>Copy to draft</ha-button></div>
+    </dialog>`;
+  }
+
+  copySchedule() {
+    const selection = this.copyDialog;
+    const source = this.devices.find((device) => device.device === selection?.source);
+    if (!source || this.busy || this.invalid.size || this.copyModes.size) return;
+    const groups = this.groups().filter(([, days]) => selection.days.has(days[0]));
+    const targets = this.copyTargets(source).filter((device) => selection.targets.has(device.device));
+    if (!groups.length || !targets.length) return;
+    for (const target of targets) {
+      const draft = this.drafts.get(target.device);
+      const thermostat = source.type === "thermostat";
+      const size = thermostat ? 24 : 16;
+      for (const [, days] of groups) for (const day of days) {
+        const slots = this.activeSlots(source, day);
+        for (let period = 0; period < HEATMISER_SLOTS[source.type]; period++) {
+          const offset = day * size + period * 4;
+          const slot = slots[period] ?? (thermostat ? [24, 0] : [24, 0, 24, 0]);
+          slot.forEach((value, field) => { draft[offset + field] = value; });
+        }
+        this.markSlotChange(target, day);
+      }
+      if (target.mode !== source.mode) this.copyModes.set(target.device, { mode: source.mode, source: source.device });
+    }
+    this.copyDialog = null;
     this.editing = null;
     this.render();
   }
@@ -664,6 +752,18 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       ha-selector { display: block; margin: 12px 0; }
       ha-alert { display: block; margin: 12px 0; }
       #synchronise[hidden] { display: none; }
+      #copy-dialog { box-sizing: border-box; width: min(560px, calc(100vw - 32px)); max-height: min(90dvh, 800px);
+        padding: 20px; border: 0; border-radius: 12px; color: var(--primary-text-color);
+        background: var(--card-background-color, var(--primary-background-color)); box-shadow: var(--ha-card-box-shadow); }
+      #copy-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+      #copy-dialog h2 { margin: 0; font-size: 1.25rem; }
+      #copy-dialog p { color: var(--secondary-text-color); }
+      #copy-dialog fieldset { border: 1px solid var(--divider-color); border-radius: 8px; margin: 12px 0; }
+      .copy-day, .copy-target { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+      .copy-day > span:first-of-type { min-width: 90px; }
+      .copy-preview { display: flex; flex: 1; min-width: 0; height: 8px; overflow: hidden; border-radius: 3px; }
+      .copy-preview .segment { border-right: 0; }
+      .copy-actions { display: flex; justify-content: flex-end; gap: 8px; }
       @media (max-width: 420px) {
         .content { --initials-width: 3.2rem; }
         .editor { --period-label-height: 20px; }
@@ -680,15 +780,17 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       ${this.error ? `<ha-alert alert-type="error">${heatmiserEscape(this.error)}</ha-alert>` : ""}
       ${this.linkWarning ? `<ha-alert alert-type="warning">${heatmiserEscape(this.linkWarning)}</ha-alert>` : ""}
       ${this.unreadDevices.length ? `<ha-alert alert-type="warning">Devices without a loaded schedule are excluded from editing, synchronisation and mode alignment.</ha-alert>` : ""}
+      ${this.copyModes.size ? `<ha-alert alert-type="warning">On Apply, schedule modes will change for: ${[...this.copyModes.keys()].map((id) => heatmiserEscape(this.devices.find((device) => device.device === id)?.name ?? id)).join(", ")}. Mode changes may partially succeed if an error occurs.</ha-alert>` : ""}
       <span id="edit-state" role="status">${this.invalid.size ? "Correct invalid values before applying." : this.isDirty() ? "Unsaved changes" : ""}</span>
       ${!this.devices.length ? `<div id="statuses">${this.statusHtml()}</div><p>${!this.config.device.length ? "Select Heatmiser Edge devices in the card editor." : this.loadedConfig ? "No cached schedules are available yet." : "Loading cached schedules…"}</p>` : `
         ${this.config.single_device && this.devices.length > 1 ? deviceSelector : ""}
         <div id="statuses">${this.statusHtml()}</div>
         ${this.modeHtml()}
+        ${this.config.single_device && this.visibleDevices()[0] && this.copyTargets(this.visibleDevices()[0]).length ? `<ha-button id="copy" ${this.busy || this.invalid.size || this.copyModes.size ? "disabled" : ""}>Copy schedule to other devices</ha-button>${this.copyModes.size ? "<p>Apply the pending mode changes before making another copy.</p>" : ""}` : ""}
         ${!this.config.single_device && this.devices.length > 1 ? `<ha-button id="synchronise" ${!this.hasDiscrepancies() ? "hidden" : ""} ${this.busy || this.invalid.size ? "disabled" : ""}>Synchronise across the group</ha-button>` : ""}
         <div class="days">${this.daysHtml()}</div>
       `}
-    </div></ha-card>`;
+    </div>${this.copyDialogHtml()}</ha-card>`;
     const selector = this.shadowRoot.querySelector("#device-selector");
     if (selector) {
       if (haSelector) {
@@ -722,6 +824,28 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         button.dataset.slotAdd !== undefined,
       )));
     this.shadowRoot.querySelector("#apply")?.addEventListener("click", () => this.apply());
+    this.shadowRoot.querySelector("#copy")?.addEventListener("click", () => this.openCopy());
+    const dialog = this.shadowRoot.querySelector("#copy-dialog");
+    if (dialog) {
+      const close = () => {
+        this.copyDialog = null;
+        this.applyLinkedDevice();
+        this.render();
+      };
+      dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
+      this.shadowRoot.querySelector("#copy-cancel").addEventListener("click", close);
+      this.shadowRoot.querySelector("#copy-confirm").addEventListener("click", () => this.copySchedule());
+      dialog.querySelectorAll("[data-copy-day], [data-copy-target]").forEach((checkbox) =>
+        checkbox.addEventListener("change", () => {
+          const isDay = checkbox.dataset.copyDay !== undefined;
+          const set = isDay ? this.copyDialog.days : this.copyDialog.targets;
+          const value = isDay ? Number(checkbox.dataset.copyDay) : checkbox.dataset.copyTarget;
+          if (checkbox.checked) set.add(value); else set.delete(value);
+          this.shadowRoot.querySelector("#copy-warnings").innerHTML = this.copyWarningHtml();
+          this.shadowRoot.querySelector("#copy-confirm").disabled = !this.copyDialog.days.size || !this.copyDialog.targets.size;
+        }));
+      dialog.showModal();
+    }
     this.shadowRoot.querySelector("#synchronise")?.addEventListener("click", () => this.synchronise());
     this.bindEditButtons();
     this.shadowRoot.querySelectorAll("[data-mode]").forEach((button) =>
@@ -772,9 +896,36 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }
     const selector = this.shadowRoot.querySelector("#device-selector");
     if (selector) selector.disabled = this.busy || this.invalid.size > 0;
+    const copy = this.shadowRoot.querySelector("#copy");
+    if (copy) copy.disabled = this.busy || this.invalid.size > 0 || this.copyModes.size > 0;
     if (hadInvalid && this.linkDevice !== null && !this.invalid.size && !this.busy) {
       this.applyLinkedDevice();
       this.render();
+    }
+  }
+
+  async checkCopyModes(updates, requireAligned = false) {
+    const result = await this.service("get_schedules", { devices: this.config.device }, true);
+    const current = result.response?.devices;
+    if (!Array.isArray(current)) throw new Error("Unable to verify current schedules before changing modes.");
+    const reconciled = [];
+    for (const device of this.devices) {
+      const fresh = current.find((item) => item.device === device.device);
+      const pending = this.copyModes.get(device.device);
+      if (!fresh || fresh.type !== device.type || !Array.isArray(fresh.registers) ||
+          (fresh.mode !== device.mode && (!pending || fresh.mode !== pending.mode)) ||
+          (requireAligned && pending && fresh.mode !== pending.mode)) {
+        throw new Error(`Schedule mode or availability changed for ${device.name}; reload before applying.`);
+      }
+      const update = updates.find((item) => item.device === device.device);
+      if (update.changes.some((change) => fresh.registers[change.register - 50] !== change.expected)) {
+        throw new Error(`Schedule for ${device.name} changed since loading; reload before applying.`);
+      }
+      if (pending && fresh.mode === pending.mode) reconciled.push(device);
+    }
+    for (const device of reconciled) {
+      device.mode = this.copyModes.get(device.device).mode;
+      this.copyModes.delete(device.device);
     }
   }
 
@@ -790,8 +941,21 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     }));
     this.busy = true;
     this.revision++;
-    this.shadowRoot.querySelectorAll("[data-field], [data-slot-add], [data-slot-remove], [data-mode], [data-edit-day], #apply, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
+    this.shadowRoot.querySelectorAll("[data-field], [data-slot-add], [data-slot-remove], [data-mode], [data-edit-day], #apply, #copy, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
+    let modeAttempted = false, stageAttempted = false;
     try {
+      if (this.copyModes.size) {
+        await this.checkCopyModes(updates);
+        if (this.copyModes.size) {
+          const pending = [...this.copyModes.entries()];
+          const { source, mode } = pending[0][1];
+          modeAttempted = true;
+          await this.service("align_schedule_modes", { devices: [source, ...pending.map(([id]) => id)], mode });
+          await this.checkCopyModes(updates, true);
+        }
+        updates.forEach((update) => { update.expected_mode = this.devices.find((device) => device.device === update.device).mode; });
+      }
+      stageAttempted = true;
       await this.service("stage_schedules", { updates });
       for (const device of this.devices) {
         device.registers = this.drafts.get(device.device).slice();
@@ -800,7 +964,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       this.slotChanges.clear();
       this.error = "";
     } catch (error) {
-      this.error = `Unable to apply schedules: ${error.message || error}`;
+      this.error = `Unable to apply schedules: ${error.message || error}${modeAttempted ? ". Some schedule modes may already have changed." : ""}${stageAttempted ? " Schedule staging could not be confirmed; check the devices before retrying." : " Schedule changes remain drafts."}`;
     } finally {
       this.busy = false;
       this.applyLinkedDevice();
