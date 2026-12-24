@@ -84,12 +84,21 @@ loads, the linked device is selected unless you have chosen another device.
 
 ### Timelines and periods
 
-- Click a timeline or its **Edit** button to edit four periods.
+- Click a timeline or its **Edit** button to edit up to six thermostat periods
+  or four timer periods.
 - Thermostats use start times and temperatures; timers use on and off times.
 - The initial thermostat temperature carries over from the previous day.
   Timer bars include overnight periods.
-- Clear a time to set its disabled value, 24:00. Reserved thermostat
-  registers are preserved.
+- Use the green **+** buttons to insert or append periods. New periods use a
+  neighbouring start time; set the desired time and temperature or off time
+  before applying.
+- The red **−** button removes a period and shifts later periods together.
+  Unused slots have their time set to 24:00 (both on and off times for timers).
+  Reserved thermostat registers are preserved. All registers for the affected
+  day are staged on add or remove.
+- When selected devices or days have different period counts, adding is
+  available only if all have room; fields and removal require the period to
+  exist on all of them. Existing gaps are compacted when adding or removing.
 - When days are grouped, the bar shows the first stored day. If stored days
   differ, the card warns that an edit applies to that field on every day in
   the group.

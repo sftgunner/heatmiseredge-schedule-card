@@ -5,6 +5,7 @@ const HEATMISER_DAYS = [
 ];
 const HEATMISER_MODES = { 0: "Weekday/Weekend", 1: "7 day", 2: "24 hour", 3: "No schedule" };
 const HEATMISER_MODE_ORDER = [1, 0, 2, 3];
+const HEATMISER_SLOTS = { thermostat: 6, timer: 4 };
 
 function heatmiserEscape(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -19,6 +20,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.devices = [];
     this.unreadDevices = [];
     this.drafts = new Map();
+    this.slotChanges = new Map();
     this.invalid = new Set();
     this.busy = false;
     this.error = "";
@@ -66,6 +68,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     this.devices = [];
     this.unreadDevices = [];
     this.drafts.clear();
+    this.slotChanges.clear();
     this.invalid.clear();
     this.editing = null;
     this.error = "";
@@ -159,7 +162,9 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       const devices = result.response?.devices;
       if (!Array.isArray(devices) || devices.length !== config.device.length ||
           devices.some((device, index) => device.device !== config.device[index] ||
-            !(Array.isArray(device.registers) || (device.type === null && device.registers === null)))) {
+            !((device.type === "thermostat" && Array.isArray(device.registers) && device.registers.length === 168) ||
+              (device.type === "timer" && Array.isArray(device.registers) && device.registers.length === 112) ||
+              (device.type === null && device.registers === null)))) {
         throw new Error("The integration returned an invalid schedule response.");
       }
       const preserve = this.busy || this.isDirty() || this.invalid.size > 0;
@@ -177,6 +182,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         this.devices = devices.filter((device) => Array.isArray(device.registers));
         this.unreadDevices = devices.filter((device) => device.registers === null);
         this.drafts = new Map(this.devices.map((device) => [device.device, device.registers.slice()]));
+        this.slotChanges.clear();
         if (!this.devices.some((device) => device.device === this.activeDevice)) {
           this.activeDevice = this.devices[0]?.device ?? null;
         }
@@ -201,7 +207,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 
   isDirty() {
-    return this.devices.some((device) => {
+    return this.slotChanges.size > 0 || this.devices.some((device) => {
       const draft = this.drafts.get(device.device);
       return draft && draft.some((value, index) => value !== device.registers[index]);
     });
@@ -287,7 +293,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     const values = this.drafts.get(device.device);
     const thermostat = device.type === "thermostat";
     const start = day * (thermostat ? 24 : 16);
-    return Array.from({ length: 4 }, (_, period) =>
+    return Array.from({ length: HEATMISER_SLOTS[device.type] }, (_, period) =>
       values.slice(start + period * 4, start + period * 4 + (thermostat ? 3 : 4))).flat();
   }
 
@@ -301,7 +307,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     if (device.type === "timer") {
       const ranges = [];
       const addRanges = (sourceDay, previous) => {
-        for (let period = 0; period < 4; period++) {
+        for (let period = 0; period < HEATMISER_SLOTS.timer; period++) {
           const offset = sourceDay * 16 + period * 4;
           const on = this.minutes(values, offset), off = this.minutes(values, offset + 2);
           if (on === null || off === null || on === off) continue;
@@ -337,13 +343,13 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     let previous = null;
     for (let ago = 1; ago <= 7 && previous === null; ago++) {
       const offset = ((day - ago + 7) % 7) * 24;
-      const slots = Array.from({ length: 4 }, (_, period) => {
+      const slots = Array.from({ length: HEATMISER_SLOTS.thermostat }, (_, period) => {
         const index = offset + period * 4;
         return { time: this.minutes(values, index), value: values[index + 2] };
       }).filter((slot) => slot.time !== null).sort((a, b) => a.time - b.time);
       if (slots.length) previous = slots[slots.length - 1].value;
     }
-    const events = Array.from({ length: 4 }, (_, period) => {
+    const events = Array.from({ length: HEATMISER_SLOTS.thermostat }, (_, period) => {
       const offset = day * 24 + period * 4;
       return { time: this.minutes(values, offset), value: values[offset + 2] };
     }).filter((slot) => slot.time !== null).sort((a, b) => a.time - b.time);
@@ -391,7 +397,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       const values = this.drafts.get(device.device);
       const timer = device.type === "timer";
       const start = day * (timer ? 16 : 24);
-      return Array.from({ length: 4 }, (_, period) => start + period * 4).some((offset) =>
+      return Array.from({ length: HEATMISER_SLOTS[device.type] }, (_, period) => start + period * 4).some((offset) =>
         this.formatTime(values, offset) === null || (timer && this.formatTime(values, offset + 2) === null));
     }));
   }
@@ -421,15 +427,67 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       }
       const winner = [...groups.values()].sort((a, b) => b.length - a.length)[0][0];
       const source = this.drafts.get(winner.device).slice();
+      const slots = this.activeSlots(winner, day);
       for (const device of this.devices) {
         const target = this.drafts.get(device.device);
-        for (let period = 0; period < 4; period++) {
+        let changed = false;
+        for (let period = 0; period < HEATMISER_SLOTS[device.type]; period++) {
           const offset = day * daySize + period * 4;
-          for (let field = 0; field < fields; field++) target[offset + field] = source[offset + field];
+          const slot = slots[period] ?? (thermostat ? [24, 0, source[offset + 2]] : [24, 0, 24, 0]);
+          for (let field = 0; field < fields; field++) {
+            if (target[offset + field] !== slot[field]) changed = true;
+            target[offset + field] = slot[field];
+          }
         }
+        if (changed) this.markSlotChange(device, day);
       }
     }
     this.editing = null;
+    this.render();
+  }
+
+  activeSlots(device, day) {
+    const values = this.drafts.get(device.device);
+    const start = day * (device.type === "thermostat" ? 24 : 16);
+    return Array.from({ length: HEATMISER_SLOTS[device.type] }, (_, period) => start + period * 4)
+      .filter((offset) => this.formatTime(values, offset) !== "")
+      .map((offset) => values.slice(offset, offset + (device.type === "thermostat" ? 3 : 4)));
+  }
+
+  markSlotChange(device, day) {
+    if (!this.slotChanges.has(device.device)) this.slotChanges.set(device.device, new Set());
+    this.slotChanges.get(device.device).add(day);
+  }
+
+  changeSlots(days, index, adding) {
+    if (this.busy || this.invalid.size) return;
+    const devices = this.visibleDevices();
+    const targets = devices.flatMap((device) => days.map((day) => ({
+      device, day, slots: this.activeSlots(device, day),
+    })));
+    if (targets.some(({ device, slots }) => adding
+      ? slots.length >= HEATMISER_SLOTS[device.type] : index >= slots.length)) return;
+    for (const { device, day, slots } of targets) {
+      if (adding) {
+        const neighbour = slots[Math.min(index, slots.length - 1)];
+        const time = neighbour && this.formatTime(neighbour, 0) ? neighbour.slice(0, 2) : [0, 0];
+        const temperature = Number.isInteger(neighbour?.[2]) && neighbour[2] >= 50 && neighbour[2] <= 350
+          ? neighbour[2] : 200;
+        const slot = device.type === "thermostat"
+          ? [...time, temperature] : [...time, ...time];
+        slots.splice(Math.min(index, slots.length), 0, slot);
+      } else {
+        slots.splice(index, 1);
+      }
+      const draft = this.drafts.get(device.device);
+      const start = day * (device.type === "thermostat" ? 24 : 16);
+      for (let period = 0; period < HEATMISER_SLOTS[device.type]; period++) {
+        const offset = start + period * 4;
+        const slot = slots[period] ?? (device.type === "thermostat" ? [24, 0] : [24, 0, 24, 0]);
+        slot.forEach((value, field) => { draft[offset + field] = value; });
+      }
+      this.markSlotChange(device, day);
+    }
     this.render();
   }
 
@@ -469,26 +527,42 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     if (!this.editing || this.editing.day !== days[0]) return "";
     const device = this.devices.find((item) => item.device === this.editing.device);
     if (!device || !this.visibleDevices().includes(device)) return "";
-    const values = this.drafts.get(device.device);
     const thermostat = device.type === "thermostat";
-    const start = days[0] * (thermostat ? 24 : 16);
     const differs = this.hasGroupedDayDifferences(days);
     const groupEdit = !this.config.single_device && this.devices.length > 1;
+    const targets = this.visibleDevices().flatMap((item) => days.map((day) => {
+      const count = this.activeSlots(item, day).length;
+      const values = this.drafts.get(item.device);
+      const start = day * (item.type === "thermostat" ? 24 : 16);
+      const hasGaps = Array.from({ length: count }, (_, period) => start + period * 4)
+        .some((offset) => this.formatTime(values, offset) === "");
+      return { count, hasGaps };
+    }));
+    const slots = this.activeSlots(device, days[0]);
+    const canAdd = targets.every(({ count }) => count < HEATMISER_SLOTS[device.type]);
+    const countsDiffer = targets.some(({ count }) => count !== slots.length);
+    const hasGaps = targets.some((target) => target.hasGaps);
     return `<div class="editor">
-      <p>${groupEdit ? `Editing all ${this.devices.length} devices. Only changed fields are shared. Values shown are from ${heatmiserEscape(device.name)}.` :
+      <p>${groupEdit ? `Editing all ${this.devices.length} devices. Field edits and period changes apply to all. Values shown are from ${heatmiserEscape(device.name)}.` :
         `Editing ${heatmiserEscape(device.name)}`}</p>
       ${differs ? `<ha-alert alert-type="warning">Stored days in this group differ. An edited field changes for all days in the group.</ha-alert>` : ""}
-      ${Array.from({ length: 4 }, (_, period) => {
-        const offset = start + period * 4;
+      ${countsDiffer ? `<ha-alert alert-type="warning">Period counts differ. Fields and removal are available only where the period exists on every selected day and device.</ha-alert>` : ""}
+      ${hasGaps ? `<ha-alert alert-type="warning">Stored periods contain gaps. Add or remove a period to make them adjacent before editing fields.</ha-alert>` : ""}
+      ${slots.map((slot, period) => {
+        const exists = targets.every(({ count }) => period < count);
+        const enabled = exists && !hasGaps;
+        const disabled = enabled ? "" : " disabled";
         const attrs = `data-device="${heatmiserEscape(device.device)}" data-days="${days.join(",")}" data-period="${period}"`;
-        return `<div class="period"><span>Period ${period + 1}</span>
-          ${this.fieldHtml(thermostat ? "Start" : "On", "time", this.formatTime(values, offset) ?? "", `${attrs} data-field="start"`)}
+        return `<div class="slot-actions${period === 0 ? " leading" : ""}"><ha-icon-button class="slot-add" data-slot-add="${period}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period before ${period + 1}" title="Add period before ${period + 1}"><ha-icon icon="mdi:plus"></ha-icon></ha-icon-button></div>
+        <div class="period"><span>Period ${period + 1}</span>
+          ${this.fieldHtml(thermostat ? "Start" : "On", "time", this.formatTime(slot, 0) ?? "", `${attrs} data-field="start"${disabled}`)}
           ${thermostat
-            ? this.fieldHtml("Temperature (°C)", "number", values[offset + 2] / 10, `${attrs} data-field="temperature" min="5" max="35" step="0.1"`)
-            : this.fieldHtml("Off", "time", this.formatTime(values, offset + 2) ?? "", `${attrs} data-field="end"`)}
+            ? this.fieldHtml("Temperature (°C)", "number", slot[2] / 10, `${attrs} data-field="temperature" min="5" max="35" step="0.1"${disabled}`)
+            : this.fieldHtml("Off", "time", this.formatTime(slot, 2) ?? "", `${attrs} data-field="end"${disabled}`)}
+          <ha-icon-button class="slot-remove" data-slot-remove="${period}" data-days="${days.join(",")}" ${exists ? "" : "disabled"} label="Remove period ${period + 1}" title="Remove period ${period + 1}"><ha-icon icon="mdi:minus"></ha-icon></ha-icon-button>
         </div>`;
       }).join("")}
-      <small>Clear a time to disable it (24:00).</small>
+      <div class="slot-actions trailing${slots.length ? "" : " leading"}"><ha-icon-button class="slot-add" data-slot-add="${slots.length}" data-days="${days.join(",")}" ${canAdd ? "" : "disabled"} label="Add period" title="Add period"><ha-icon icon="mdi:plus"></ha-icon></ha-icon-button></div>
     </div>`;
   }
 
@@ -575,14 +649,29 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       .group-warning[hidden] { display: none; }
       .editor { margin: 12px 0; padding: 12px; border-radius: 8px; background: var(--secondary-background-color); }
       .editor p { margin: 0 0 8px; color: var(--secondary-text-color); }
-      .period { display: grid; grid-template-columns: 70px minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 8px; margin: 8px 0; }
+      .period { display: grid; grid-template-columns: 70px minmax(0, 1fr) minmax(0, 1fr) 28px; align-items: center; gap: 8px; min-height: 56px; }
+      .slot-actions { display: flex; justify-content: flex-end; align-items: center; position: relative; z-index: 1; height: 0; }
+      .slot-actions.leading { margin-top: 14px; }
+      .slot-actions.trailing { margin-bottom: 14px; }
+      .slot-add, .slot-remove { --ha-icon-button-size: 24px; --ha-icon-button-border: 2px solid currentColor;
+        --ha-icon-button-border-radius: 6px; --ha-icon-button-background: color-mix(in srgb, currentColor 14%, transparent); --mdc-icon-size: 18px; }
+      .slot-add { color: color-mix(in srgb, var(--success-color, #2e7d32) 65%, var(--primary-text-color, #222)); }
+      .slot-remove { color: color-mix(in srgb, var(--error-color, #db4437) 65%, var(--primary-text-color, #222)); }
+      .slot-add[disabled], .slot-remove[disabled] { color: var(--disabled-text-color, #777); }
       ha-input, .period label, .period input { min-width: 0; width: 100%; box-sizing: border-box; }
       .period label { display: grid; gap: 4px; font-size: 0.9em; }
       .period input { color: var(--primary-text-color); background: var(--secondary-background-color); border: 1px solid var(--divider-color); border-radius: 4px; padding: 8px; }
       ha-selector { display: block; margin: 12px 0; }
       ha-alert { display: block; margin: 12px 0; }
       #synchronise[hidden] { display: none; }
-      @media (max-width: 420px) { .content { --initials-width: 3.2rem; } .period { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .period > span { grid-column: 1 / -1; } }
+      @media (max-width: 420px) {
+        .content { --initials-width: 3.2rem; }
+        .editor { --period-label-height: 20px; }
+        .period { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; }
+        .period > span { grid-column: 1 / -1; line-height: var(--period-label-height); }
+        .slot-actions { transform: translateY(calc((var(--period-label-height) + 8px) / 2)); }
+        .slot-actions.trailing { margin-bottom: 16px; }
+      }
     </style><ha-card>
       <div class="schedule-header"><h1>${title}</h1><div class="header-actions">
         ${this.devices.length ? `<ha-button id="apply" ${this.busy || !this.isDirty() || this.invalid.size ? "disabled" : ""}>Apply</ha-button>` : ""}
@@ -626,6 +715,12 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       field.addEventListener("input", () => this.updateField(field));
       field.addEventListener("change", () => this.updateField(field));
     });
+    this.shadowRoot.querySelectorAll("[data-slot-add], [data-slot-remove]").forEach((button) =>
+      button.addEventListener("click", () => this.changeSlots(
+        button.dataset.days.split(",").map(Number),
+        Number(button.dataset.slotAdd ?? button.dataset.slotRemove),
+        button.dataset.slotAdd !== undefined,
+      )));
     this.shadowRoot.querySelector("#apply")?.addEventListener("click", () => this.apply());
     this.shadowRoot.querySelector("#synchronise")?.addEventListener("click", () => this.synchronise());
     this.bindEditButtons();
@@ -649,8 +744,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       }
     } else {
       const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(field.value);
-      if (field.value === "") values = [24, 0];
-      else if (match) values = [Number(match[1]), Number(match[2])];
+      if (match) values = [Number(match[1]), Number(match[2])];
       if (!values) this.invalid.add(key);
       else this.invalid.delete(key);
     }
@@ -690,17 +784,20 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       device: device.device,
       expected_mode: device.mode,
       changes: this.drafts.get(device.device).flatMap((value, index) =>
-        value === device.registers[index] ? [] : [{ register: index + 50, value, expected: device.registers[index] }]),
+        value === device.registers[index] && !this.slotChanges.get(device.device)?.has(
+          Math.floor(index / (device.type === "thermostat" ? 24 : 16))
+        ) ? [] : [{ register: index + 50, value, expected: device.registers[index] }]),
     }));
     this.busy = true;
     this.revision++;
-    this.shadowRoot.querySelectorAll("[data-field], [data-mode], [data-edit-day], #apply, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
+    this.shadowRoot.querySelectorAll("[data-field], [data-slot-add], [data-slot-remove], [data-mode], [data-edit-day], #apply, #synchronise, #device-selector").forEach((element) => { element.disabled = true; });
     try {
       await this.service("stage_schedules", { updates });
       for (const device of this.devices) {
         device.registers = this.drafts.get(device.device).slice();
         if (updates.some((update) => update.device === device.device && update.changes.length)) device.pending = true;
       }
+      this.slotChanges.clear();
       this.error = "";
     } catch (error) {
       this.error = `Unable to apply schedules: ${error.message || error}`;

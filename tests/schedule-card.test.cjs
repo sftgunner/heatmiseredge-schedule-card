@@ -579,14 +579,14 @@ test("synchronisation selects the daily majority, breaks ties by device order, a
   card.drafts.get("2")[50] = 190;
   card.drafts.get("0")[27] = 123;
   card.drafts.get("1")[27] = 456;
-  card.drafts.get("0")[40] = 42;
+  card.drafts.get("0")[43] = 42;
   assert.equal(card.hasDiscrepancies(), true);
   card.synchronise();
   assert.deepEqual(card.devices.map((device) => card.drafts.get(device.device)[26]), [210, 210, 210]);
   assert.deepEqual(card.devices.map((device) => card.drafts.get(device.device)[50]), [170, 170, 170]);
   assert.equal(card.drafts.get("0")[27], 123);
   assert.equal(card.drafts.get("1")[27], 456);
-  assert.equal(card.drafts.get("0")[40], 42);
+  assert.equal(card.drafts.get("0")[43], 42);
   assert.equal(card.hasDiscrepancies(), false);
   assert.equal(card.devices[0].registers[26], 0);
 });
@@ -595,7 +595,7 @@ test("timelines carry thermostat setpoints and overnight timer periods across mi
   const thermostat = cardWith([1]);
   const values = thermostat.drafts.get("0");
   for (let day = 0; day < 7; day++) {
-    for (let period = 0; period < 4; period++) values[day * 24 + period * 4] = 24;
+    for (let period = 0; period < 6; period++) values[day * 24 + period * 4] = 24;
   }
   values[0] = 22;
   values[2] = 180;
@@ -623,4 +623,157 @@ test("timelines carry thermostat setpoints and overnight timer periods across mi
     { start: 540, end: 600, value: true },
     { start: 600, end: 1440, value: false },
   ]));
+});
+
+function setDaySlots(card, id, day, slots) {
+  const device = card.devices.find((item) => item.device === id);
+  const thermostat = device.type === "thermostat";
+  const start = day * (thermostat ? 24 : 16);
+  const count = thermostat ? 6 : 4;
+  for (const values of [device.registers, card.drafts.get(id)]) {
+    for (let period = 0; period < count; period++) {
+      const slot = slots[period] ?? (thermostat ? [24, 0, 170] : [24, 0, 24, 0]);
+      slot.forEach((value, field) => { values[start + period * 4 + field] = value; });
+      if (thermostat) values[start + period * 4 + 3] = 100 + period;
+    }
+  }
+}
+
+test("inserting and removing thermostat periods shifts slots and stages all six with expected values", async () => {
+  const card = cardWith([1]);
+  setDaySlots(card, "0", 1, [[6, 0, 180], [12, 0, 200], [21, 0, 160]]);
+  const original = card.devices[0].registers.slice();
+  card.changeSlots([1], 1, true);
+  assert.equal(JSON.stringify(card.activeSlots(card.devices[0], 1)), JSON.stringify([
+    [6, 0, 180], [12, 0, 200], [12, 0, 200], [21, 0, 160],
+  ]));
+  assert.deepEqual(card.drafts.get("0").slice(24, 48).filter((_, index) => index % 4 === 3),
+    [100, 101, 102, 103, 104, 105]);
+  let updates;
+  card.service = async (_, data) => { updates = data.updates; };
+  await card.apply();
+  const changes = updates[0].changes;
+  assert.equal(changes.length, 24);
+  assert.deepEqual(Array.from(changes, (change) => change.register), Array.from({ length: 24 }, (_, i) => 74 + i));
+  assert.deepEqual(Array.from(changes, (change) => change.expected), original.slice(24, 48));
+  assert.equal(card.isDirty(), false);
+  card.changeSlots([1], 1, false);
+  assert.equal(JSON.stringify(card.activeSlots(card.devices[0], 1)), JSON.stringify([
+    [6, 0, 180], [12, 0, 200], [21, 0, 160],
+  ]));
+  assert.deepEqual(card.drafts.get("0").slice(36, 38), [24, 0]);
+  await card.apply();
+  assert.equal(updates[0].changes.length, 24);
+});
+
+test("six thermostat periods render, affect timelines and comparisons, and enforce capacity", () => {
+  const card = cardWith([1, 1]);
+  const slots = [[1, 0, 150], [4, 0, 160], [7, 0, 170], [10, 0, 180], [13, 0, 190], [16, 0, 200]];
+  setDaySlots(card, "0", 1, slots);
+  setDaySlots(card, "1", 1, slots);
+  card.editing = { day: 1, device: "0" };
+  assert.match(card.editorHtml([1]), /Period 6/);
+  assert.match(card.editorHtml([1]), /data-slot-add="6"[^>]*disabled/);
+  assert.equal(card.segments(card.devices[0], 1).at(-1).value, 200);
+  card.drafts.get("1")[46] = 210;
+  assert.equal(card.hasDiscrepancies(), true);
+  assert.equal(card.variants([1]).length, 2);
+  const before = card.drafts.get("0").slice();
+  card.changeSlots([1], 2, true);
+  assert.deepEqual(card.drafts.get("0"), before);
+  assert.equal(card.slotChanges.size, 0);
+  card.synchronise();
+  assert.equal(card.drafts.get("1")[46], 200);
+});
+
+test("group changes compact gaps and preserve each day's and device's other values", async () => {
+  const card = cardWith([0, 0]);
+  setDaySlots(card, "0", 1, [[6, 0, 180], [24, 0, 160], [18, 30, 210]]);
+  setDaySlots(card, "0", 2, [[7, 0, 175], [20, 0, 190]]);
+  setDaySlots(card, "1", 1, [[8, 0, 185], [19, 0, 195]]);
+  setDaySlots(card, "1", 2, [[9, 0, 165], [21, 0, 200]]);
+  card.editing = { day: 1, device: "0" };
+  assert.match(card.editorHtml([1, 2]), /contain gaps/);
+  card.changeSlots([1, 2], 0, false);
+  for (const device of card.devices) for (const day of [1, 2]) {
+    const values = card.drafts.get(device.device);
+    assert.deepEqual(values.slice(day * 24 + 4, day * 24 + 6), [24, 0]);
+  }
+  assert.equal(card.drafts.get("0")[26], 210);
+  assert.equal(card.drafts.get("1")[26], 195);
+  let updates;
+  card.service = async (_, data) => { updates = data.updates; };
+  await card.apply();
+  assert.deepEqual(Array.from(updates, (update) => update.changes.length), [48, 48]);
+});
+
+test("timer slot changes stay within four periods and disable both times", async () => {
+  const card = cardWith([1], "timer");
+  setDaySlots(card, "0", 1, [[6, 0, 7, 0], [12, 0, 13, 0], [18, 0, 20, 0]]);
+  card.changeSlots([1], 1, true);
+  assert.equal(JSON.stringify(card.activeSlots(card.devices[0], 1)), JSON.stringify([
+    [6, 0, 7, 0], [12, 0, 12, 0], [12, 0, 13, 0], [18, 0, 20, 0],
+  ]));
+  card.editing = { day: 1, device: "0" };
+  assert.match(card.editorHtml([1]), /data-slot-add="4"[^>]*disabled/);
+  card.changeSlots([1], 0, false);
+  assert.deepEqual(card.drafts.get("0").slice(28, 32), [24, 0, 24, 0]);
+  let changes;
+  card.service = async (_, data) => { changes = data.updates[0].changes; };
+  await card.apply();
+  assert.deepEqual(Array.from(changes, (change) => change.register), Array.from({ length: 16 }, (_, i) => 66 + i));
+});
+
+test("empty time input cannot create a gap and failed staging retains full-block edits", async () => {
+  const card = cardWith([1]);
+  setDaySlots(card, "0", 1, [[6, 0, 180], [12, 0, 200]]);
+  const field = { dataset: { device: "0", days: "1", period: "0", field: "start" }, value: "" };
+  card.updateField(field);
+  assert.equal(card.invalid.size, 1);
+  assert.equal(card.drafts.get("0")[24], 6);
+  card.changeSlots([1], 0, false);
+  assert.equal(card.slotChanges.size, 0);
+  field.value = "06:00";
+  card.updateField(field);
+  card.changeSlots([1], 0, false);
+  card.service = async () => { throw new Error("conflict"); };
+  await card.apply();
+  assert.match(card.error, /conflict/);
+  assert.equal(card.isDirty(), true);
+  assert.equal(card.slotChanges.get("0").has(1), true);
+});
+
+test("rendered slot buttons invoke insertion and removal", () => {
+  const card = cardWith([1]);
+  setDaySlots(card, "0", 1, [[6, 0, 180], [18, 0, 200]]);
+  card.editing = { day: 1, device: "0" };
+  const html = card.editorHtml([1]);
+  assert.match(html, /<ha-icon-button class="slot-add"[^>]*label="Add period before 2"[^>]*><ha-icon icon="mdi:plus">/);
+  assert.match(html, /<ha-icon-button class="slot-remove"[^>]*label="Remove period 1"[^>]*><ha-icon icon="mdi:minus">/);
+  assert.doesNotMatch(html, /Remove a period to disable/);
+  setDaySlots(card, "0", 2, []);
+  card.editing.day = 2;
+  assert.match(card.editorHtml([2]), /<ha-icon-button class="slot-add"[^>]*data-slot-add="0"[^>]*label="Add period"/);
+  card.editing.day = 1;
+  const add = { dataset: { days: "1", slotAdd: "1" }, addEventListener: (_, handler) => { add.click = handler; } };
+  const remove = { dataset: { days: "1", slotRemove: "0" }, addEventListener: (_, handler) => { remove.click = handler; } };
+  card.shadowRoot.querySelectorAll = (selector) => selector === "[data-slot-add], [data-slot-remove]" ? [add, remove] : [];
+  card.render = Card.prototype.render;
+  card.render();
+  add.click();
+  assert.equal(card.activeSlots(card.devices[0], 1).length, 3);
+  remove.click();
+  assert.equal(card.activeSlots(card.devices[0], 1).length, 2);
+  assert.equal(card.drafts.get("0")[24], 18);
+});
+
+test("the sixth thermostat period carries into the next day and incomplete responses are rejected", async () => {
+  const card = cardWith([1]);
+  setDaySlots(card, "0", 0, [[1, 0, 150], [4, 0, 160], [7, 0, 170],
+    [10, 0, 180], [13, 0, 190], [22, 0, 210]]);
+  setDaySlots(card, "0", 1, [[8, 0, 200]]);
+  assert.equal(card.segments(card.devices[0], 1)[0].value, 210);
+  card.service = async () => ({ response: { devices: [{ ...card.devices[0], registers: [0] }] } });
+  await card.load();
+  assert.match(card.error, /invalid schedule response/);
 });
