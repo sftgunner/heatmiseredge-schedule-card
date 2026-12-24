@@ -255,7 +255,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         device.accessible === false ? "Power was off when last read." : "Power is off."
       }</ha-alert>` : "";
       return `<div class="device-status"><div class="status"><ha-icon icon="${device.type === "timer" ? "mdi:timer-outline" : "mdi:thermostat"}"></ha-icon>
-        <span><strong>${heatmiserEscape(device.name)}</strong> · ${state}${temperature}${mode}${device.pending ? " · Update in progress..." : ""}</span></div>${warning}</div>`;
+        <span><strong>${heatmiserEscape(device.name)}</strong> · ${state}${temperature}${mode}${device.pending ? " · Updating schedule..." : ""}</span></div>${warning}</div>`;
     }).join("");
     const unread = unreadDevices.map((device) => `<div class="status">
       <ha-icon icon="mdi:alert-circle-outline"></ha-icon><span><strong>${heatmiserEscape(device.name)}</strong> · ${
