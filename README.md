@@ -41,6 +41,22 @@ single_device: false
 
 The existing single-device `device: DEVICE_ID` configuration also works.
 
+### Schedule tile
+
+Add **Heatmiser Edge schedule tile** to a dashboard and select one thermostat
+or timer. The tile is named after the device by default; tapping it opens the
+schedule editor in a popup. The full schedule card remains available.
+
+```yaml
+type: custom:heatmiseredge-schedule-tile-card
+device: DEVICE_ID
+# name: Heating schedule
+```
+
+`name` is optional and overrides the tile and popup title. The popup asks
+before discarding unapplied or invalid edits and stays open while a write is
+being staged. Applying a change has the same behaviour as the full card.
+
 ## Editing schedules
 
 ### Link to a device
@@ -111,8 +127,8 @@ loads, the linked device is selected unless you have chosen another device.
 
 ## Applying changes
 
-- Edits stay in the browser until **Apply** is clicked. Apply checks that the
-  schedule mode and edited registers have not changed since loading, then
+- Edits stay in the browser until **Apply** at the top right is clicked. Apply
+  checks that the schedule mode and edited registers have not changed since loading, then
   stages changes in the integration's register cache.
 - The integration writes staged values on a subsequent poll and retries
   failures. The device status shows **Write pending** until the write succeeds.

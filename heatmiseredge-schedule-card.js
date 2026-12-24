@@ -529,6 +529,17 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
         `<option value="${heatmiserEscape(device.device)}" ${device.device === this.activeDevice ? "selected" : ""}>${heatmiserEscape(device.name)}</option>`
       ).join("")}</select></label>`;
     this.shadowRoot.innerHTML = `<style>
+      .schedule-header { position: var(--heatmiser-schedule-header-position, static); top: 0; z-index: 1;
+        display: flex; align-items: center; gap: 12px;
+        background: var(--ha-card-background, var(--card-background-color, var(--primary-background-color, white)));
+        padding: var(--ha-space-5, 20px) var(--ha-space-4, 16px) var(--ha-space-6, 24px); }
+      .schedule-header h1 { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere;
+        color: var(--ha-card-header-color, var(--primary-text-color));
+        font-family: var(--ha-card-header-font-family, inherit);
+        font-size: var(--ha-card-header-font-size, var(--ha-font-size-2xl, 24px));
+        line-height: var(--ha-line-height-condensed, 1.2);
+        font-weight: var(--ha-font-weight-normal, 400); letter-spacing: -.012em; }
+      .header-actions { display: flex; align-items: center; gap: 8px; flex: none; }
       .content { --initials-width: 4.5rem; padding: 0 16px 16px; min-width: 0; }
       #statuses { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
       .status { display: flex; gap: 8px; align-items: center; padding: 8px; max-width: 100%; min-width: 0; box-sizing: border-box; overflow-wrap: anywhere; border-radius: 8px; background: var(--secondary-background-color); }
@@ -559,22 +570,24 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       .period label { display: grid; gap: 4px; font-size: 0.9em; }
       .period input { color: var(--primary-text-color); background: var(--secondary-background-color); border: 1px solid var(--divider-color); border-radius: 4px; padding: 8px; }
       ha-selector { display: block; margin: 12px 0; }
-      .actions { margin-top: 16px; display: flex; gap: 12px; align-items: center; }
       ha-alert { display: block; margin: 12px 0; }
       #synchronise[hidden] { display: none; }
       @media (max-width: 420px) { .content { --initials-width: 3.2rem; } .period { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .period > span { grid-column: 1 / -1; } }
-    </style><ha-card header="${title}"><div class="content">
+    </style><ha-card>
+      <div class="schedule-header"><h1>${title}</h1><div class="header-actions">
+        ${this.devices.length ? `<ha-button id="apply" ${this.busy || !this.isDirty() || this.invalid.size ? "disabled" : ""}>Apply</ha-button>` : ""}
+        <slot name="header-actions"></slot>
+      </div></div><div class="content">
       ${this.error ? `<ha-alert alert-type="error">${heatmiserEscape(this.error)}</ha-alert>` : ""}
       ${this.linkWarning ? `<ha-alert alert-type="warning">${heatmiserEscape(this.linkWarning)}</ha-alert>` : ""}
       ${this.unreadDevices.length ? `<ha-alert alert-type="warning">Devices without a loaded schedule are excluded from editing, synchronisation and mode alignment.</ha-alert>` : ""}
+      <span id="edit-state" role="status">${this.invalid.size ? "Correct invalid values before applying." : this.isDirty() ? "Unsaved changes" : ""}</span>
       ${!this.devices.length ? `<div id="statuses">${this.statusHtml()}</div><p>${!this.config.device.length ? "Select Heatmiser Edge devices in the card editor." : this.loadedConfig ? "No cached schedules are available yet." : "Loading cached schedules…"}</p>` : `
         ${this.config.single_device && this.devices.length > 1 ? deviceSelector : ""}
         <div id="statuses">${this.statusHtml()}</div>
         ${this.modeHtml()}
         ${!this.config.single_device && this.devices.length > 1 ? `<ha-button id="synchronise" ${!this.hasDiscrepancies() ? "hidden" : ""} ${this.busy || this.invalid.size ? "disabled" : ""}>Synchronise across the group</ha-button>` : ""}
         <div class="days">${this.daysHtml()}</div>
-        <div class="actions"><ha-button id="apply" ${this.busy || !this.isDirty() || this.invalid.size ? "disabled" : ""}>Apply</ha-button>
-        <span id="edit-state">${this.invalid.size ? "Correct invalid values before applying." : this.isDirty() ? "Unsaved changes" : ""}</span></div>
       `}
     </div></ha-card>`;
     const selector = this.shadowRoot.querySelector("#device-selector");
@@ -707,14 +720,245 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
   }
 }
 
+class HeatmiserEdgeScheduleTileCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.deviceName = "";
+    this.nameError = "";
+    this.nameDevice = null;
+  }
+
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "device", required: true, selector: { device: { integration: "heatmiser_edge" } } },
+        { name: "name", selector: { text: {} } },
+      ],
+      computeLabel: (schema) => ({ device: "Thermostat or timer", name: "Name (optional)" })[schema.name],
+    };
+  }
+
+  static getStubConfig() { return { device: "" }; }
+
+  setConfig(config) {
+    if (typeof config.device !== "string" || (config.device && !config.device.trim())) {
+      throw new Error("Select a Heatmiser Edge device.");
+    }
+    if (config.name !== undefined && typeof config.name !== "string") {
+      throw new Error("The tile name must be text.");
+    }
+    this.config = { ...config };
+    this.deviceName = "";
+    this.nameError = "";
+    this.nameDevice = null;
+    this.render();
+    this.loadName();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this.loadName();
+  }
+
+  connectedCallback() { this.loadName(); }
+
+  getCardSize() { return 1; }
+  getGridOptions() { return { columns: 12, min_columns: 3, rows: 1 }; }
+
+  async loadName() {
+    const config = this.config;
+    if (!config?.device || config.name || !this._hass || this.nameDevice === config.device) return;
+    this.nameDevice = config.device;
+    try {
+      const result = await this._hass.callWS({
+        type: "call_service", domain: "heatmiser_edge", service: "get_schedules",
+        service_data: { devices: [config.device] }, return_response: true,
+      });
+      if (this.config !== config) return;
+      const devices = result.response?.devices;
+      if (!Array.isArray(devices) || devices.length !== 1 || devices[0].device !== config.device ||
+          typeof devices[0].name !== "string" || !devices[0].name.trim()) {
+        throw new Error("The integration returned an invalid device name.");
+      }
+      this.deviceName = devices[0].name;
+      this.nameError = "";
+    } catch (error) {
+      if (this.config !== config) return;
+      this.nameError = `Unable to load device name: ${error.message || error}`;
+    }
+    this.updateLabel();
+  }
+
+  updateLabel() {
+    const label = this.shadowRoot.querySelector("#label");
+    const error = this.shadowRoot.querySelector("#error");
+    if (label) label.textContent = this.config.name || (this.deviceName ? `${this.deviceName} schedule` :
+      this.config.device ? "Schedule" : "Select a Heatmiser Edge device");
+    if (error) {
+      error.textContent = this.nameError;
+      error.hidden = !this.nameError;
+    }
+  }
+
+  openSchedule() {
+    if (!this.config?.device) return;
+    if (this.nameError) {
+      this.nameDevice = null;
+      this.loadName();
+    }
+    this.dispatchEvent(new CustomEvent("show-dialog", {
+      bubbles: true,
+      composed: true,
+      detail: {
+        dialogTag: "heatmiseredge-schedule-dialog",
+        dialogImport: () => Promise.resolve(),
+        dialogParams: { device: this.config.device, title: this.config.name || (this.deviceName ? `${this.deviceName} schedule` : "Schedule") },
+      },
+    }));
+  }
+
+  render() {
+    this.shadowRoot.innerHTML = `<style>
+      ha-card { height: 100%; }
+      button { box-sizing: border-box; font: inherit; color: var(--primary-text-color); background: transparent; border: 0;
+        width: 100%; min-height: 56px; padding: 8px 12px; display: flex; align-items: center;
+        gap: 12px; text-align: left; cursor: pointer; }
+      button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+      button:disabled { cursor: default; }
+      .icon { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
+        color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 20%, transparent); flex: none; }
+      .text { min-width: 0; flex: 1; }
+      #label, #error { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #label { display: block; }
+      #error { color: var(--error-color); font-size: .8em; }
+      #error:not([hidden]) { display: block; }
+    </style><ha-card><button type="button" ${this.config.device ? "" : "disabled"}>
+      <span class="icon"><ha-icon icon="mdi:calendar-clock"></ha-icon></span>
+      <span class="text"><span id="label"></span><span id="error" role="alert" hidden></span></span>
+    </button></ha-card>`;
+    this.updateLabel();
+    this.shadowRoot.querySelector("button").addEventListener("click", () => this.openSchedule());
+  }
+}
+
+class HeatmiserEdgeScheduleDialog extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.onBeforeUnload = (event) => {
+      if (this.editor && (this.editor.busy || this.editor.isDirty() || this.editor.invalid.size)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this.editor) this.editor.hass = hass;
+  }
+
+  connectedCallback() {
+    if (this.dialog && !this.dialog.open) this.dialog.showModal();
+  }
+
+  disconnectedCallback() {
+    window.removeEventListener("beforeunload", this.onBeforeUnload);
+  }
+
+  showDialog({ device, title }) {
+    this.historyUrl = window.location.href;
+    this.hasDialogHistory = window.history.state?.dialog === "heatmiseredge-schedule-dialog";
+    window.addEventListener("beforeunload", this.onBeforeUnload);
+    this.shadowRoot.innerHTML = `<style>
+      dialog { box-sizing: border-box; width: min(900px, calc(100% - 32px)); max-width: none;
+        max-height: min(90dvh, 100% - 32px); padding: 0; border: 0; border-radius: 12px;
+        background: var(--card-background-color, var(--primary-background-color));
+        color: var(--primary-text-color); box-shadow: var(--ha-card-box-shadow); }
+      dialog::backdrop { background: rgba(0, 0, 0, .55); }
+      button { font: inherit; color: var(--primary-color); background: transparent; border: 0;
+        padding: 10px; cursor: pointer; }
+      #message { color: var(--error-color); margin: 0 16px; }
+      heatmiseredge-schedule-card { display: block; }
+      heatmiseredge-schedule-card { --ha-card-border-width: 0; --ha-card-box-shadow: none;
+        --heatmiser-schedule-header-position: sticky; }
+    </style><dialog>
+      <p id="message" role="alert"></p><div id="editor"></div>
+    </dialog>`;
+    this.dialog = this.shadowRoot.querySelector("dialog");
+    this.dialog.setAttribute("aria-label", title);
+    this.editor = document.createElement("heatmiseredge-schedule-card");
+    this.editor.setConfig({ device, title });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.slot = "header-actions";
+    close.autofocus = true;
+    close.textContent = "Close";
+    close.addEventListener("click", () => this.closeDialog());
+    this.editor.appendChild(close);
+    if (this._hass) this.editor.hass = this._hass;
+    this.shadowRoot.querySelector("#editor").appendChild(this.editor);
+    this.dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      this.closeDialog();
+    });
+    this.dialog.addEventListener("click", (event) => {
+      if (event.target === this.dialog) this.closeDialog();
+    });
+    if (this.isConnected) this.dialog.showModal();
+  }
+
+  closeDialog() {
+    if (!this.dialog?.open) return true;
+    if (this.editor.busy) {
+      this.shadowRoot.querySelector("#message").textContent = "Wait for the current operation to finish before closing.";
+      this.restoreDialogHistory();
+      return false;
+    }
+    if ((this.editor.isDirty() || this.editor.invalid.size) &&
+        !window.confirm("Discard unapplied schedule edits?")) {
+      this.restoreDialogHistory();
+      return false;
+    }
+    this.dialog.close();
+    window.removeEventListener("beforeunload", this.onBeforeUnload);
+    this.editor.remove();
+    this.editor = null;
+    this.dispatchEvent(new CustomEvent("dialog-closed", {
+      bubbles: true, composed: true, detail: { dialog: "heatmiseredge-schedule-dialog" },
+    }));
+    return true;
+  }
+
+  restoreDialogHistory() {
+    if (this.hasDialogHistory && !window.history.state?.dialog) {
+      window.history.pushState({ dialog: "heatmiseredge-schedule-dialog" }, "", this.historyUrl);
+    }
+  }
+}
+
 if (!customElements.get("heatmiseredge-schedule-card")) {
   customElements.define("heatmiseredge-schedule-card", HeatmiserEdgeScheduleCard);
+}
+if (!customElements.get("heatmiseredge-schedule-dialog")) {
+  customElements.define("heatmiseredge-schedule-dialog", HeatmiserEdgeScheduleDialog);
+}
+if (!customElements.get("heatmiseredge-schedule-tile-card")) {
+  customElements.define("heatmiseredge-schedule-tile-card", HeatmiserEdgeScheduleTileCard);
 }
 window.customCards = window.customCards || [];
 window.customCards.push({
   type: "heatmiseredge-schedule-card",
   name: "Heatmiser Edge schedule card",
   description: "View and edit schedules for Heatmiser Edge thermostats or timers.",
+  preview: false,
+  documentationURL: "https://github.com/sftgunner/heatmiseredge-schedule-card",
+});
+window.customCards.push({
+  type: "heatmiseredge-schedule-tile-card",
+  name: "Heatmiser Edge schedule tile",
+  description: "Open one thermostat or timer schedule in a popup.",
   preview: false,
   documentationURL: "https://github.com/sftgunner/heatmiseredge-schedule-card",
 });

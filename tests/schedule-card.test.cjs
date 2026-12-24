@@ -8,9 +8,11 @@ const listeners = new Map();
 const context = vm.createContext({
   HTMLElement: class { attachShadow() { this.shadowRoot = { querySelector: () => null, querySelectorAll: () => [] }; } },
   customElements: { get: () => false, define: () => {} },
+  CustomEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
   window: {
     confirm: () => true,
     location: { pathname: "/heating-schedule/specific-thermostat", search: "" },
+    history: { state: null, pushState(state) { this.state = state; } },
     addEventListener: (type, handler) => {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(handler);
@@ -21,6 +23,8 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../heatmiseredge-schedule-card.js"), "utf8"), context);
 const Card = vm.runInContext("HeatmiserEdgeScheduleCard", context);
+const Tile = vm.runInContext("HeatmiserEdgeScheduleTileCard", context);
+const Dialog = vm.runInContext("HeatmiserEdgeScheduleDialog", context);
 
 function cardWith(modes, type = "thermostat") {
   const card = new Card();
@@ -70,6 +74,25 @@ test("single-device mode hides group mode warnings and alignment when switching 
   card.render();
   assert.match(card.shadowRoot.innerHTML, /Schedule modes differ/);
   assert.match(card.shadowRoot.innerHTML, /data-mode="1"/);
+});
+
+test("apply is in the header and follows the edit state", () => {
+  const card = cardWith([1]);
+  card.render = Card.prototype.render;
+  card.render();
+  let html = card.shadowRoot.innerHTML;
+  assert.ok(html.indexOf('id="apply"') < html.indexOf('class="days"'));
+  assert.match(html, /id="apply" disabled/);
+  assert.equal((html.match(/id="apply"/g) || []).length, 1);
+  card.drafts.get("0")[26] = 200;
+  card.render();
+  html = card.shadowRoot.innerHTML;
+  assert.match(html, /id="apply" >Apply/);
+  assert.match(html, /Unsaved changes/);
+  card.invalid.add("invalid");
+  card.render();
+  assert.match(card.shadowRoot.innerHTML, /id="apply" disabled/);
+  assert.match(card.shadowRoot.innerHTML, /Correct invalid values before applying/);
 });
 
 test("weekday edits only change the selected field and preserve other days", () => {
@@ -351,6 +374,102 @@ test("a link received during an invalid edit waits until the edit is corrected",
   } finally {
     context.window.location.search = "";
   }
+});
+
+test("schedule tile resolves the device name and opens that device's editor", async () => {
+  const tile = new Tile();
+  tile.render = () => {};
+  tile.updateLabel = () => {};
+  tile.setConfig({ device: "device-1" });
+  let request;
+  tile._hass = { callWS: async (message) => {
+    request = message;
+    return { response: { devices: [{ device: "device-1", name: "Kitchen" }] } };
+  } };
+  await tile.loadName();
+  assert.equal(tile.deviceName, "Kitchen");
+  assert.equal(request.service, "get_schedules");
+  assert.deepEqual(Array.from(request.service_data.devices), ["device-1"]);
+  let event;
+  tile.dispatchEvent = (value) => { event = value; };
+  tile.openSchedule();
+  assert.equal(event.type, "show-dialog");
+  assert.equal(event.detail.dialogParams.device, "device-1");
+  assert.equal(event.detail.dialogParams.title, "Kitchen schedule");
+  assert.equal(event.composed, true);
+});
+
+test("schedule tile reports name failures and ignores stale device responses", async () => {
+  const tile = new Tile();
+  tile.render = () => {};
+  tile.updateLabel = () => {};
+  tile.setConfig({ device: "old" });
+  let resolve;
+  tile._hass = { callWS: () => new Promise((done) => { resolve = done; }) };
+  const pending = tile.loadName();
+  tile._hass = null;
+  tile.setConfig({ device: "new" });
+  resolve({ response: { devices: [{ device: "old", name: "Old" }] } });
+  await pending;
+  assert.equal(tile.deviceName, "");
+  tile._hass = { callWS: async () => { throw new Error("Offline"); } };
+  await tile.loadName();
+  assert.match(tile.nameError, /Offline/);
+  tile._hass = null;
+  tile.setConfig({ device: "new", name: "My schedule" });
+  tile.dispatchEvent = (event) => {
+    assert.equal(event.detail.dialogParams.title, "My schedule");
+  };
+  tile.openSchedule();
+});
+
+test("schedule popup guards unapplied and invalid edits and blocks closing during apply", () => {
+  const popup = new Dialog();
+  const message = { textContent: "" };
+  popup.shadowRoot.querySelector = () => message;
+  let removed = false;
+  popup.dialog = { open: true, close() { this.open = false; } };
+  popup.editor = { busy: true, invalid: new Set(), isDirty: () => true, remove: () => { removed = true; } };
+  popup.hasDialogHistory = true;
+  popup.historyUrl = "http://example.test/heating";
+  let closed;
+  popup.dispatchEvent = (event) => { closed = event; };
+  assert.equal(popup.closeDialog(), false);
+  assert.match(message.textContent, /Wait/);
+  assert.equal(context.window.history.state.dialog, "heatmiseredge-schedule-dialog");
+  popup.editor.busy = false;
+  context.window.confirm = () => false;
+  try {
+    assert.equal(popup.closeDialog(), false);
+    assert.equal(popup.dialog.open, true);
+    context.window.history.state = null;
+    assert.equal(popup.closeDialog(), false);
+    assert.equal(context.window.history.state.dialog, "heatmiseredge-schedule-dialog");
+    popup.editor.isDirty = () => false;
+    popup.editor.invalid.add("invalid");
+    assert.equal(popup.closeDialog(), false);
+    context.window.confirm = () => true;
+    assert.equal(popup.closeDialog(), true);
+    assert.equal(removed, true);
+    assert.equal(closed.detail.dialog, "heatmiseredge-schedule-dialog");
+  } finally {
+    context.window.confirm = () => true;
+    context.window.history.state = null;
+  }
+});
+
+test("schedule popup guards browser unload when edits are pending", () => {
+  const popup = new Dialog();
+  popup.editor = { busy: false, invalid: new Set(), isDirty: () => true };
+  let prevented = false;
+  const event = { preventDefault: () => { prevented = true; } };
+  popup.onBeforeUnload(event);
+  assert.equal(prevented, true);
+  assert.equal(event.returnValue, "");
+  popup.editor.isDirty = () => false;
+  prevented = false;
+  popup.onBeforeUnload(event);
+  assert.equal(prevented, false);
 });
 
 test("timer on segments share the warm thermostat colour and text contrast", () => {
