@@ -311,7 +311,7 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     ).join("");
     const select = `<select aria-label="Temperature (°C)" ${attributes}>${stored}${options}</select>`;
     if (!customElements.get("ha-picker-field")) return `<label>Temperature (°C)${select}</label>`;
-    return `<div class="native-temperature"><ha-picker-field label="Temperature (°C)" value="${heatmiserEscape(value / 10)} °C" hide-clear-icon ${disabled} aria-hidden="true" inert></ha-picker-field>${select}</div>`;
+    return `<div class="native-temperature"><ha-picker-field label="Temperature" value="${heatmiserEscape(value / 10)} °C" hide-clear-icon ${disabled} aria-hidden="true" inert></ha-picker-field>${select}</div>`;
   }
 
   visibleDevices() {

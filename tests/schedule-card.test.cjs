@@ -379,7 +379,7 @@ test("iOS temperature uses the Home Assistant field appearance with a native sel
     card.editing = { day: 1, device: "0" };
     card.drafts.get("0")[26] = 200;
     const html = card.editorHtml([1]);
-    assert.match(html, /<ha-picker-field label="Temperature \(°C\)" value="20 °C" hide-clear-icon[^>]*aria-hidden="true" inert><\/ha-picker-field><select aria-label="Temperature \(°C\)"/);
+    assert.match(html, /<ha-picker-field label="Temperature" value="20 °C" hide-clear-icon[^>]*aria-hidden="true" inert><\/ha-picker-field><select aria-label="Temperature \(°C\)"/);
     const picker = { localName: "ha-picker-field", value: "20 °C" };
     card.updateField({
       dataset: { device: "0", days: "1", period: "0", field: "temperature" },
