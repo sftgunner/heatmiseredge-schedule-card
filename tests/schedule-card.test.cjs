@@ -95,6 +95,94 @@ test("apply is in the header and follows the edit state", () => {
   assert.match(card.shadowRoot.innerHTML, /Correct invalid values before applying/);
 });
 
+test("single-device status shows heating or idle and warns only when power is off", () => {
+  const card = cardWith([1]);
+  const device = card.devices[0];
+  Object.assign(device, { power: 1, relay: 0, temperature: 20.5 });
+  let html = card.statusHtml();
+  assert.match(html, /Device 0<\/strong> · Idle · 20\.5 °C/);
+  assert.doesNotMatch(html, /Power|7 day|alert-type="warning"/);
+  device.relay = 1;
+  assert.match(card.statusHtml(), /Device 0<\/strong> · Heating · 20\.5 °C/);
+  device.power = 0;
+  html = card.statusHtml();
+  assert.match(html, /alert-type="warning">Power is off/);
+  device.accessible = false;
+  html = card.statusHtml();
+  assert.match(html, /Unavailable/);
+  assert.match(html, /Power was off when last read/);
+  device.power = undefined;
+  assert.doesNotMatch(card.statusHtml(), /Power.*off/);
+});
+
+test("group statuses retain modes and timer output while selection hides other devices", () => {
+  const card = cardWith([1, 2], "timer");
+  Object.assign(card.devices[0], { power: 1, relay: 1 });
+  Object.assign(card.devices[1], { power: 0, relay: 0 });
+  let html = card.statusHtml();
+  assert.match(html, /Device 0<\/strong> · Output on · 7 day/);
+  assert.match(html, /Device 1<\/strong> · Output off · 24 hour/);
+  assert.match(html, /alert-type="warning">Power is off/);
+  assert.doesNotMatch(html, /Power on/);
+  card.config.single_device = true;
+  card.activeDevice = "0";
+  html = card.statusHtml();
+  assert.match(html, /Output on/);
+  assert.doesNotMatch(html, /Device 1|7 day|24 hour|Power/);
+  card.activeDevice = "1";
+  html = card.statusHtml();
+  assert.match(html, /Device 1.*Output off.*Power is off/s);
+  assert.doesNotMatch(html, /Device 0|24 hour/);
+});
+
+test("group status shows schedule modes only while loaded devices differ", async () => {
+  for (const [mode, label] of [[0, "Weekday/Weekend"], [1, "7 day"], [2, "24 hour"], [3, "No schedule"]]) {
+    const card = cardWith([mode, mode]);
+    card.unreadDevices = [{ device: "2", name: "Unread", registers: null }];
+    assert.ok(!card.statusHtml().includes(label));
+    if (mode === 3) assert.match(card.modeHtml(), /Scheduling is disabled/);
+  }
+  const card = cardWith([1, 1]);
+  const statuses = {};
+  card.shadowRoot.activeElement = {};
+  card.shadowRoot.querySelector = (query) => query === "#statuses" ? statuses : null;
+  let mode = 2;
+  card.service = async () => ({ response: { devices: card.devices.map((device, index) =>
+    ({ ...device, mode: index ? mode : 1 })) } });
+  await card.load(true);
+  assert.match(statuses.innerHTML, /7 day/);
+  assert.match(statuses.innerHTML, /24 hour/);
+  mode = 1;
+  await card.load(true);
+  assert.doesNotMatch(statuses.innerHTML, /7 day|24 hour/);
+});
+
+test("power warnings update during a refresh that preserves unsaved edits", async () => {
+  const card = cardWith([1]);
+  Object.assign(card.devices[0], { power: 1, relay: 0 });
+  card.drafts.get("0")[26] = 200;
+  const statuses = {};
+  card.shadowRoot.querySelector = (query) => query === "#statuses" ? statuses : null;
+  card.service = async () => ({ response: { devices: [{ ...card.devices[0], power: 0 }] } });
+  await card.load(true);
+  assert.match(statuses.innerHTML, /alert-type="warning">Power is off/);
+  assert.equal(card.drafts.get("0")[26], 200);
+});
+
+test("editor describes one device without the group editing message", () => {
+  const card = cardWith([1]);
+  card.editing = { day: 1, device: "0" };
+  assert.match(card.editorHtml([1]), /Editing Device 0/);
+  assert.doesNotMatch(card.editorHtml([1]), /Editing all|fields are shared/);
+  const group = cardWith([1, 1]);
+  group.editing = { day: 1, device: "0" };
+  assert.match(group.editorHtml([1]), /Editing all 2 devices/);
+  group.config.single_device = true;
+  group.activeDevice = "0";
+  assert.match(group.editorHtml([1]), /Editing Device 0/);
+  assert.doesNotMatch(group.editorHtml([1]), /Editing all/);
+});
+
 test("weekday edits only change the selected field and preserve other days", () => {
   const card = cardWith([0]);
   card.updateField({ dataset: { device: "0", days: "1,2,3,4,5", period: "0", field: "temperature" }, value: "21.5" });

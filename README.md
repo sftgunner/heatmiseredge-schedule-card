@@ -55,7 +55,8 @@ device: DEVICE_ID
 
 `name` is optional and overrides the tile and popup title. The popup asks
 before discarding unapplied or invalid edits and stays open while a write is
-being staged. Applying a change has the same behaviour as the full card.
+being staged. It respects phone safe areas for cutouts and system UI. Applying a
+change has the same behaviour as the full card.
 
 ## Editing schedules
 
@@ -119,6 +120,10 @@ loads, the linked device is selected unless you have chosen another device.
 
 ### Device availability
 
+- Thermostat status shows **Idle** or **Heating**. A powered-off device shows
+  a warning; for an unavailable device, this reflects its last cached power
+  state. Schedule modes appear in the status list only when displayed devices
+  have different modes.
 - Devices without a loaded schedule are excluded from editing, synchronisation,
   and mode alignment. They appear in the status list in group mode. In
   single-device mode, only loaded devices are listed.

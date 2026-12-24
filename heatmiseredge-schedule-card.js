@@ -220,15 +220,23 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
 
   statusHtml() {
     const showDevice = (device) => !this.config.single_device || device.device === this.activeDevice;
-    const available = this.devices.filter(showDevice).map((device) => {
+    const visible = this.devices.filter(showDevice);
+    const unreadDevices = this.unreadDevices.filter(showDevice);
+    const showMode = new Set(visible.map((device) => device.mode)).size > 1;
+    const available = visible.map((device) => {
       const state = device.accessible === false ? "Unavailable" :
-        `Power ${device.power === 1 ? "on" : "off"} · ${device.type === "timer" ? "Output" : "Heating"} ${device.relay === 1 ? "on" : "off"}`;
+        device.type === "timer" ? `Output ${device.relay === 1 ? "on" : "off"}` :
+          device.relay === 1 ? "Heating" : "Idle";
       const temperature = device.type === "thermostat" && Number.isFinite(device.temperature)
         ? ` · ${device.temperature.toFixed(1)} °C` : "";
-      return `<div class="status"><ha-icon icon="${device.type === "timer" ? "mdi:timer-outline" : "mdi:thermostat"}"></ha-icon>
-        <span><strong>${heatmiserEscape(device.name)}</strong> · ${state}${temperature} · ${heatmiserEscape(HEATMISER_MODES[device.mode] ?? "Unknown mode")}${device.pending ? " · Write pending (lost on restart)" : ""}</span></div>`;
+      const mode = showMode ? ` · ${heatmiserEscape(HEATMISER_MODES[device.mode] ?? "Unknown mode")}` : "";
+      const warning = device.power === 0 ? `<ha-alert alert-type="warning">${
+        device.accessible === false ? "Power was off when last read." : "Power is off."
+      }</ha-alert>` : "";
+      return `<div class="device-status"><div class="status"><ha-icon icon="${device.type === "timer" ? "mdi:timer-outline" : "mdi:thermostat"}"></ha-icon>
+        <span><strong>${heatmiserEscape(device.name)}</strong> · ${state}${temperature}${mode}${device.pending ? " · Write pending (lost on restart)" : ""}</span></div>${warning}</div>`;
     }).join("");
-    const unread = this.unreadDevices.filter(showDevice).map((device) => `<div class="status">
+    const unread = unreadDevices.map((device) => `<div class="status">
       <ha-icon icon="mdi:alert-circle-outline"></ha-icon><span><strong>${heatmiserEscape(device.name)}</strong> · ${
         device.registers === null ? "Schedule unavailable (device not yet read)" : "Schedule available after edits are applied"
       }</span></div>`).join("");
@@ -465,10 +473,10 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
     const thermostat = device.type === "thermostat";
     const start = days[0] * (thermostat ? 24 : 16);
     const differs = this.hasGroupedDayDifferences(days);
+    const groupEdit = !this.config.single_device && this.devices.length > 1;
     return `<div class="editor">
-      <p>${this.config.single_device ? `Editing ${heatmiserEscape(device.name)}` :
-        `Editing all ${this.devices.length} devices. Only changed fields are shared.`}
-        ${!this.config.single_device && this.devices.length > 1 ? ` Values shown are from ${heatmiserEscape(device.name)}.` : ""}</p>
+      <p>${groupEdit ? `Editing all ${this.devices.length} devices. Only changed fields are shared. Values shown are from ${heatmiserEscape(device.name)}.` :
+        `Editing ${heatmiserEscape(device.name)}`}</p>
       ${differs ? `<ha-alert alert-type="warning">Stored days in this group differ. An edited field changes for all days in the group.</ha-alert>` : ""}
       ${Array.from({ length: 4 }, (_, period) => {
         const offset = start + period * 4;
@@ -542,6 +550,8 @@ class HeatmiserEdgeScheduleCard extends HTMLElement {
       .header-actions { display: flex; align-items: center; gap: 8px; flex: none; }
       .content { --initials-width: 4.5rem; padding: 0 16px 16px; min-width: 0; }
       #statuses { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+      .device-status { max-width: 100%; min-width: 0; }
+      .device-status ha-alert { margin: 8px 0 0; }
       .status { display: flex; gap: 8px; align-items: center; padding: 8px; max-width: 100%; min-width: 0; box-sizing: border-box; overflow-wrap: anywhere; border-radius: 8px; background: var(--secondary-background-color); }
       .align { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
       .day { margin: 18px 0; }
@@ -872,8 +882,15 @@ class HeatmiserEdgeScheduleDialog extends HTMLElement {
     this.hasDialogHistory = window.history.state?.dialog === "heatmiseredge-schedule-dialog";
     window.addEventListener("beforeunload", this.onBeforeUnload);
     this.shadowRoot.innerHTML = `<style>
-      dialog { box-sizing: border-box; width: min(900px, calc(100% - 32px)); max-width: none;
-        max-height: min(90dvh, 100% - 32px); padding: 0; border: 0; border-radius: 12px;
+      dialog { --schedule-safe-top: max(16px, env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+        --schedule-safe-right: max(16px, env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
+        --schedule-safe-bottom: max(16px, env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+        --schedule-safe-left: max(16px, env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+        position: fixed; inset: var(--schedule-safe-top) var(--schedule-safe-right) var(--schedule-safe-bottom) var(--schedule-safe-left);
+        box-sizing: border-box; margin: auto;
+        width: min(900px, max(0px, calc(100vw - var(--schedule-safe-left) - var(--schedule-safe-right)))); max-width: none;
+        max-height: min(90dvh, max(0px, calc(100dvh - var(--schedule-safe-top) - var(--schedule-safe-bottom))));
+        padding: 0; border: 0; border-radius: 12px;
         background: var(--card-background-color, var(--primary-background-color));
         color: var(--primary-text-color); box-shadow: var(--ha-card-box-shadow); }
       dialog::backdrop { background: rgba(0, 0, 0, .55); }
